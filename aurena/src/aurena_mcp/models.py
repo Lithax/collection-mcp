@@ -200,6 +200,85 @@ def strip_html(html_text: str | None) -> str:
     return "\n".join(line for line in lines if line)
 
 
+# aurena.at only publishes German category names: the category list returns German text even
+# when en_US is requested (the key just echoes the requested language). These English names are
+# our own translation of the top-level category ids; unknown ids (and every other language) keep
+# the upstream name.
+CATEGORY_NAMES_EN: dict[int, str] = {
+    1: "Computers & Networking",
+    2: "Printers & Scanners",
+    4: "Vehicle Trailers & Bodies",
+    5: "Vehicles",
+    6: "Vehicle Accessories & Spare Parts",
+    7: "Measuring, Testing & Inspection",
+    8: "Forklifts & Material Handling",
+    9: "Telephony & Accessories",
+    10: "Tools",
+    79: "Miscellaneous",
+    81: "Agricultural Machinery",
+    83: "Construction Machinery",
+    84: "Machinery",
+    85: "Machining Centers",
+    86: "Generators",
+    87: "Workshop Equipment",
+    88: "Cranes & Lifting Equipment",
+    89: "Construction Site Equipment",
+    90: "Lamps & Floodlights",
+    91: "Point-of-Sale Systems",
+    93: "Bathroom & Sanitary",
+    95: "Air Conditioning, Heating & Drying",
+    96: "Compressors, Pumps & Filters",
+    97: "Hardware",
+    98: "Electrical & Solar",
+    99: "Electronics & Hi-Fi",
+    100: "Photo & Video",
+    101: "Storage & Warehousing",
+    102: "Ladders & Scaffolding",
+    103: "Windows, Gates, Stairs & Fences",
+    104: "Cleaning",
+    105: "Kitchen & Household",
+    106: "Household Appliances",
+    107: "Food",
+    108: "Furniture & Home Furnishings",
+    109: "Office & Stationery",
+    110: "Safety & Fire Protection",
+    111: "Building Materials",
+    112: "Chemicals",
+    113: "Garden & Outdoor",
+    114: "Clothing & Accessories",
+    115: "Antiques & Collectibles",
+    116: "Books, Movies & Music",
+    117: "Toys",
+    118: "Baby & Kids",
+    119: "Sports Equipment",
+    120: "Pet Supplies",
+    121: "Floor & Wall Coverings",
+    122: "Health & Medicine",
+    123: "Medical Technology",
+    124: "Event Technology",
+    126: "Beauty & Wellness",
+    394: "Leisure & Craft Supplies",
+    409: "Food Technology",
+    410: "Extraction Systems",
+    431: "Advertising Equipment",
+    445: "Containers & Skips",
+    447: "Catering Equipment",
+    462: "Consumables",
+    468: "Connecting & Fastening Materials",
+    481: "Textile Manufacturing",
+    503: "Vouchers",
+    504: "Real Estate",
+    505: "Aircraft Accessories",
+}
+
+
+def localize_category_name(cat_id: int | None, upstream_name: str, language: str = "de_DE") -> str:
+    """English name for known top-level categories when en_US is requested, else the upstream name."""
+    if language == "en_US" and cat_id is not None:
+        return CATEGORY_NAMES_EN.get(int(cat_id), upstream_name)
+    return upstream_name
+
+
 def pick_localized(mapping: dict[str, Any] | None, language: str = "de_DE") -> str:
     if not isinstance(mapping, dict) or not mapping:
         return ""
@@ -312,6 +391,7 @@ def format_lot_summary(
     brands_map: dict[int, str] | None = None,
     auction_title: str | None = None,
     include_extra_details: bool = False,
+    max_image_urls: int | None = None,
 ) -> dict[str, Any]:
     lid = int(raw["lid"])
     aid = int(raw.get("aid") or 0)
@@ -339,6 +419,9 @@ def format_lot_summary(
         "has_ended": bool(raw.get("he", False)),
         "shipping_available": raw.get("tca") == "EU_S",
         "category": categories_map.get(cat_id) if (categories_map and cat_id) else None,
+        # Always expose the id: subcategories (e.g. 403) are not in aurena's category list, so the
+        # name can be null while the id still identifies the category.
+        "category_id": cat_id,
         "brand": brands_map.get(brand_id) if (brands_map and brand_id) else None,
         "primary_image_url": images_large[0] if images_large else None,
         "primary_thumbnail_url": images_thumb[0] if images_thumb else None,
@@ -351,14 +434,12 @@ def format_lot_summary(
     if include_extra_details:
         desc = strip_html(pick_localized(ld.get("de"), language))
         add_desc = strip_html(pick_localized(ld.get("ade"), language))
+        shown_images = images_large if max_image_urls is None else images_large[: max(0, max_image_urls)]
         summary["extra"] = {
             "description": desc or None,
             "additional_description": add_desc or None,
             "additional_description_image_url": normalize_aurena_asset_url(raw.get("aim")),
-            "image_urls": images_large,
-            "thumbnail_urls": images_thumb,
-            "presigned_image_urls": raw.get("pim") or [],
-            "documents": raw.get("docs") or {},
+            "image_urls": shown_images,
             "distribution": raw.get("dis"),
             "category_id": cat_id,
             "brand_id": brand_id,
@@ -371,6 +452,14 @@ def format_lot_summary(
             "auction_fee_category_id": raw.get("afci"),
             "is_highlight": bool(raw.get("ih", False)),
         }
+        if len(shown_images) < len(images_large):
+            summary["extra"]["image_urls_truncated"] = True  # use get_lot_images for the full list
+        # Thumbnails are the same files as image_urls at size "s", so they are not repeated;
+        # empty containers are left out instead of being sent as [] / {}.
+        if raw.get("pim"):
+            summary["extra"]["presigned_image_urls"] = raw["pim"]
+        if raw.get("docs"):
+            summary["extra"]["documents"] = raw["docs"]
     return summary
 
 

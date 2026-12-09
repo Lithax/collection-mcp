@@ -31,6 +31,7 @@ from .models import (
     format_auction_summary,
     format_lot_summary,
     normalize_aurena_asset_url,
+    localize_category_name,
     pick_localized,
 )
 
@@ -89,7 +90,7 @@ async def _get_lookup_maps(
         client.get_active_auctions(),
     )
     categories_map = {
-        int(c["id"]): pick_localized(c.get("names"), language)
+        int(c["id"]): localize_category_name(int(c["id"]), pick_localized(c.get("names"), language), language)
         for c in cat_brand.get("categories", [])
         if "id" in c
     }
@@ -270,6 +271,7 @@ async def get_lot_details(
             brands_map=brands_map,
             auction_title=auction_summary["title"] if auction_summary else None,
             include_extra_details=True,
+            max_image_urls=8,
         )
         if first_image_url is None and lot_dict.get("primary_image_url"):
             first_image_url = lot_dict["primary_image_url"]
@@ -407,15 +409,25 @@ async def get_lot_bid_history(
         }
         for b in bids
     ]
-    return {
+    total_bids = live.get("bidCount", len(formatted_bids))
+    truncated = isinstance(total_bids, int) and total_bids > len(formatted_bids)
+    result: dict[str, Any] = {
         "lot_id": lot_id,
-        "bid_count": live.get("bidCount", len(formatted_bids)),
+        "bid_count": total_bids,
+        "bids_returned": len(formatted_bids),
+        "truncated": truncated,
         "highest_bid_eur": extract_highest_bid(live.get("highestBid"))
         or (formatted_bids[0]["amount_eur"] if formatted_bids else None),
         "end_time_iso": epoch_ms_to_iso(live.get("endTime")),
         "has_ended": live.get("hasEnded"),
         "bids": formatted_bids,
     }
+    if truncated:
+        result["note"] = (
+            f"aurena.at only exposes the {len(formatted_bids)} most recent bids (newest first) "
+            f"out of {total_bids}; earlier bids and bidder identities are not available."
+        )
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -527,17 +539,26 @@ async def get_auction_details(
             _get_lookup_maps(client, language),
         )
         detail["lots_preview"] = [
-            format_lot_summary(
-                item,
-                language=language,
-                categories_map=categories_map,
-                brands_map=brands_map,
-                auction_title=detail["title"],
-                include_extra_details=False,
+            _compact_lot(
+                format_lot_summary(
+                    item,
+                    language=language,
+                    categories_map=categories_map,
+                    brands_map=brands_map,
+                    auction_title=detail["title"],
+                    include_extra_details=False,
+                )
             )
             for item in lot_res.get("items", [])
         ]
     return detail
+
+
+def _compact_lot(lot: dict[str, Any]) -> dict[str, Any]:
+    """Lot summary without image URLs and repeated auction fields, for previews inside an auction."""
+    for key in ("primary_image_url", "primary_thumbnail_url", "auction_title", "auction_id"):
+        lot.pop(key, None)
+    return lot
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -585,7 +606,11 @@ async def list_categories_and_brands(
     client = get_client()
     data = await client.get_categories_and_brands(language)
     categories = [
-        {"id": c["id"], "name": pick_localized(c.get("names"), language), "lots": c.get("lots", 0)}
+        {
+            "id": c["id"],
+            "name": localize_category_name(c["id"], pick_localized(c.get("names"), language), language),
+            "lots": c.get("lots", 0),
+        }
         for c in data.get("categories", [])
     ]
     brands = [
