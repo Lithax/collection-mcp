@@ -10,6 +10,7 @@ pipe
 janus
 fs
 shell
+#aurena
 **/*.venv
 **/bin
 **/build
@@ -26,3 +27,5 @@ AGENTS.md
 .collab/
 # built skill archives, see skills/README.md
 skills/*.zip
+
+.gitignore
