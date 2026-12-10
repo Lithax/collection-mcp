@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+from collections import Counter
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -34,6 +35,17 @@ from .models import (
     localize_category_name,
     pick_localized,
 )
+from .search import (
+    CategoryNameError,
+    ParsedQuery,
+    category_labels,
+    lot_matches,
+    lot_tokens,
+    name_matches,
+    parse_query,
+    resolve_category_names,
+    result_hint,
+)
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -43,6 +55,11 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 )
 
 SKILLS_ROOT = Path(__file__).resolve().parent.parent.parent / "skills"
+
+# Partial ("NUC*") and excluded ("-Wyse") words are checked locally against the lots that the whole-word part of
+# the query returns. 2400 lots = 25 upstream pages (about 7 MB, a few seconds); above that the search says so
+# instead of guessing.
+MAX_SCAN_LOTS = 2400
 
 _client: AurenaClient | None = None
 
@@ -107,52 +124,22 @@ async def _get_lookup_maps(
     return categories_map, brands_map, auction_titles
 
 
-@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def search_lots(
-    query: Annotated[str | None, Field(description="Free-text keyword search (German or English, e.g. 'Drehbank', 'Acer', 'Stapler').")] = None,
-    auction_ids: Annotated[list[int] | None, Field(description="Filter to specific auction IDs.")] = None,
-    category_ids: Annotated[list[int] | None, Field(description="Filter by category IDs (discover via list_categories_and_brands).")] = None,
-    brand_ids: Annotated[list[int] | None, Field(description="Filter by brand IDs (discover via list_categories_and_brands).")] = None,
-    provinces: Annotated[list[str] | None, Field(description="Austrian province or shipping codes: VIE, NOE, OOE, STMK, KTN, SBG, TIR, VBG, BGL, SHIP, GER, SWZ.")] = None,
-    sort: Annotated[SortField | None, Field(description="Sort field: END_TIME, PRICE, BID_COUNT, or LOT_SEQUENCE.")] = None,
-    sort_order: Annotated[SortOrder, Field(description="Sort direction: ASC or DESC.")] = "ASC",
-    offset: Annotated[int, Field(ge=0, description="Pagination offset.")] = 0,
-    limit: Annotated[int, Field(ge=1, le=96, description="Maximum lots to return (1-96).")] = 20,
-    language: Annotated[LanguageCode, Field(description="Response language: de_DE or en_US.")] = "de_DE",
-    include_extra_details: Annotated[bool, Field(description="Include full descriptions, all image URLs, documents, and tax/fee category IDs.")] = False,
+def _slim_lot(lot: dict[str, Any], *, images: bool = False) -> dict[str, Any]:
+    """Lot summary for list views: no thumbnail, the primary image URL only on request, no null values."""
+    lot.pop("primary_thumbnail_url", None)
+    primary = lot.pop("primary_image_url", None)
+    if images and primary:
+        lot["primary_image_url"] = primary
+    slim = {key: value for key, value in lot.items() if value is not None}
+    if isinstance(slim.get("extra"), dict):
+        slim["extra"] = {key: value for key, value in slim["extra"].items() if value is not None}
+    return slim
+
+
+def _facets_from_filter(
+    raw_filter: dict[str, Any], auction_titles: dict[int, str], language: str
 ) -> dict[str, Any]:
-    """Search and filter active auction lots on aurena.at with facets and model-friendly summaries."""
-    client = get_client()
-    search_res, (categories_map, brands_map, auction_titles) = await asyncio.gather(
-        client.search_lots(
-            query=query,
-            auction_ids=auction_ids,
-            category_ids=category_ids,
-            brand_ids=brand_ids,
-            provinces=provinces,
-            sort=sort,
-            sort_order=sort_order,
-            offset=offset,
-            limit=limit,
-            language=language,
-        ),
-        _get_lookup_maps(client, language),
-    )
-
-    items = [
-        format_lot_summary(
-            item,
-            language=language,
-            categories_map=categories_map,
-            brands_map=brands_map,
-            auction_title=auction_titles.get(int(item.get("aid") or 0)),
-            include_extra_details=include_extra_details,
-        )
-        for item in search_res.get("items", [])
-    ]
-
-    raw_filter = search_res.get("filter") or {}
-    facets = {
+    return {
         "matching_auctions": [
             {"auction_id": aid, "title": auction_titles.get(aid)}
             for aid in (raw_filter.get("auctions") or [])[:20]
@@ -168,21 +155,215 @@ async def search_lots(
         ],
     }
 
+
+def _facets_from_lots(
+    lots: list[dict[str, Any]], auction_titles: dict[int, str], brands_map: dict[int, str]
+) -> dict[str, Any]:
+    """Facets for a locally filtered result, counted from the matching lots themselves."""
+    per_auction = Counter(int(lot.get("aid") or 0) for lot in lots)
+    per_brand = Counter(lot["brd"] for lot in lots if lot.get("brd"))
     return {
-        "query": query,
-        "total_matches": search_res.get("elementCount", len(items)),
-        "offset": search_res.get("offset", offset),
-        "limit": search_res.get("limit", limit),
-        "search_web_url": build_search_web_url(
-            query=query,
+        "matching_auctions": [
+            {"auction_id": aid, "title": auction_titles.get(aid), "lots": n}
+            for aid, n in per_auction.most_common(20)
+        ],
+        "brands": [
+            {"id": brand_id, "name": brands_map.get(brand_id), "lots": n}
+            for brand_id, n in per_brand.most_common(20)
+        ],
+    }
+
+
+async def _run_search(
+    client: AurenaClient,
+    parsed: ParsedQuery,
+    *,
+    offset: int,
+    limit: int,
+    filters: dict[str, Any],
+) -> dict[str, Any]:
+    """Search upstream for the whole words of a query; apply partial/excluded words locally when affordable.
+
+    Without partial or excluded words this is one upstream request. With them, the lots matching the whole-word
+    part and the filters are fetched (at most MAX_SCAN_LOTS) and filtered here, which keeps totals and paging
+    exact. When that pool is too large nothing is guessed: the search falls back to whole words only and the
+    result says so in ``notice``.
+    """
+    if not parsed.needs_local:
+        res = await client.search_lots(query=parsed.upstream_query, offset=offset, limit=limit, **filters)
+        return {
+            "items": res.get("items") or [],
+            "total": res.get("elementCount"),
+            "offset": res.get("offset", offset),
+            "limit": res.get("limit", limit),
+            "filter": res.get("filter") or {},
+            "query_used": parsed.upstream_query,
+        }
+
+    probe = await client.search_lots(query=parsed.upstream_query, offset=0, limit=1, **filters)
+    pool = int(probe.get("elementCount") or 0)
+    if pool <= MAX_SCAN_LOTS:
+        candidates = (
+            await client.search_all_lots(pool=pool, query=parsed.upstream_query, **filters) if pool else []
+        )
+        matched = [lot for lot in candidates if lot_matches(parsed, lot_tokens(lot))]
+        local_filter: dict[str, Any] = {}
+        if parsed.partial:
+            local_filter["partial"] = parsed.partial_labels
+        if parsed.exclude:
+            local_filter["exclude"] = parsed.exclude_labels
+        local_filter["scanned"] = len(candidates)
+        return {
+            "items": matched[offset : offset + limit],
+            "total": len(matched),
+            "offset": offset,
+            "limit": limit,
+            "matched": matched,
+            "query_used": parsed.upstream_query,
+            "local_filter": local_filter,
+        }
+
+    res = await client.search_lots(query=parsed.fallback_query, offset=offset, limit=limit, **filters)
+    ignored: list[str] = []
+    if parsed.partial:
+        ignored.append("partial words searched as whole words: " + ", ".join(parsed.partial_labels))
+    if parsed.exclude:
+        ignored.append("exclusions not applied: " + ", ".join(parsed.exclude_labels))
+    return {
+        "items": res.get("items") or [],
+        "total": res.get("elementCount"),
+        "offset": res.get("offset", offset),
+        "limit": res.get("limit", limit),
+        "filter": res.get("filter") or {},
+        "query_used": parsed.fallback_query,
+        "notice": (
+            f"Local matching skipped: the whole-word part of the query matches {pool:,} lots and at most "
+            f"{MAX_SCAN_LOTS:,} can be scanned ({'; '.join(ignored)}). Narrow the search with category_names, "
+            "category_ids, auction_ids or provinces, or add a whole word."
+        ),
+    }
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def search_lots(
+    query: Annotated[str | None, Field(description=(
+        "Keywords, German or English (e.g. 'Drehbank', 'Mini PC'). Words match whole words and all must be present; "
+        "'-' and '/' split words ('Mini-PC' = 'Mini PC'). Put * at the start or end of a word for partial matches "
+        "('NUC*' also finds NUC7i3BNH, '*BNH', '*7i3*') and - in front to exclude a word ('-Wyse'). Partial and "
+        "excluded words are checked locally, so pair them with a whole word or a category/auction/province filter."
+    ))] = None,
+    auction_ids: Annotated[list[int] | None, Field(description="Only these auction IDs.")] = None,
+    exclude_auction_ids: Annotated[list[int] | None, Field(description="Leave out these auction IDs (see facets.matching_auctions or a lot's auction_id).")] = None,
+    category_ids: Annotated[list[int] | None, Field(description="Filter by category IDs.")] = None,
+    category_names: Annotated[list[str] | None, Field(description="Filter by category names instead of IDs: German or English, partial ok (e.g. ['computers', 'Werkzeug']).")] = None,
+    brand_ids: Annotated[list[int] | None, Field(description="Filter by brand IDs (look up with list_categories_and_brands(query=...)).")] = None,
+    provinces: Annotated[list[str] | None, Field(description="Austrian province or shipping codes: VIE, NOE, OOE, STMK, KTN, SBG, TIR, VBG, BGL, SHIP, GER, SWZ.")] = None,
+    sort: Annotated[SortField | None, Field(description="Sort field: END_TIME, PRICE, BID_COUNT, or LOT_SEQUENCE.")] = None,
+    sort_order: Annotated[SortOrder, Field(description="Sort direction: ASC or DESC.")] = "ASC",
+    offset: Annotated[int, Field(ge=0, description="Pagination offset.")] = 0,
+    limit: Annotated[int, Field(ge=1, le=96, description="Maximum lots to return (1-96).")] = 20,
+    language: Annotated[LanguageCode, Field(description="Response language: de_DE or en_US.")] = "de_DE",
+    include_extra_details: Annotated[bool, Field(description="Include full descriptions, all image URLs, documents, and tax/fee category IDs.")] = False,
+    include_images: Annotated[bool, Field(description="Add a primary_image_url to each lot. Off by default to save context; get_lot_images shows the photos.")] = False,
+) -> dict[str, Any]:
+    """Search active auction lots on aurena.at. Returns compact lot summaries plus facets (auctions, brands, provinces) for narrowing the search."""
+    client = get_client()
+    parsed = parse_query(query)
+
+    resolved_categories: dict[str, list[dict[str, Any]]] | None = None
+    if category_names:
+        categories_data = await client.get_categories_and_brands(language)
+        try:
+            name_ids, resolved_categories = resolve_category_names(
+                category_names, categories_data.get("categories", []), language
+            )
+        except CategoryNameError as exc:
+            raise AurenaAPIError(str(exc)) from exc
+        category_ids = list(dict.fromkeys([*(category_ids or []), *name_ids]))
+
+    search_auction_ids = auction_ids
+    if exclude_auction_ids:
+        search_auction_ids = await client.auction_ids_excluding(
+            exclude_auction_ids,
+            auction_ids=auction_ids,
+            query=parsed.upstream_query,
+            category_ids=category_ids,
+            brand_ids=brand_ids,
+            provinces=provinces,
+            language=language,
+        )
+        if not search_auction_ids:
+            return {
+                "query": query,
+                "total_matches": 0,
+                "offset": offset,
+                "limit": limit,
+                "notice": "Every matching lot is in an excluded auction.",
+                "lots": [],
+            }
+
+    filters: dict[str, Any] = {
+        "auction_ids": search_auction_ids,
+        "category_ids": category_ids,
+        "brand_ids": brand_ids,
+        "provinces": provinces,
+        "sort": sort,
+        "sort_order": sort_order,
+        "language": language,
+    }
+    outcome, (categories_map, brands_map, auction_titles) = await asyncio.gather(
+        _run_search(client, parsed, offset=offset, limit=limit, filters=filters),
+        _get_lookup_maps(client, language),
+    )
+
+    lots = [
+        _slim_lot(
+            format_lot_summary(
+                item,
+                language=language,
+                categories_map=categories_map,
+                brands_map=brands_map,
+                auction_title=auction_titles.get(int(item.get("aid") or 0)),
+                include_extra_details=include_extra_details,
+            ),
+            images=include_images,
+        )
+        for item in outcome["items"]
+    ]
+    facets = (
+        _facets_from_lots(outcome["matched"], auction_titles, brands_map)
+        if "matched" in outcome
+        else _facets_from_filter(outcome.get("filter") or {}, auction_titles, language)
+    )
+    total = outcome["total"] if outcome["total"] is not None else len(lots)
+
+    result: dict[str, Any] = {"query": query}
+    typed_query = " ".join((query or "").split()) or None
+    if outcome["query_used"] != typed_query:
+        result["query_used"] = outcome["query_used"]  # e.g. 'Mini-PC' was searched as 'Mini PC'
+    result["total_matches"] = total
+    result["offset"] = outcome["offset"]
+    result["limit"] = outcome["limit"]
+    if not exclude_auction_ids:  # an exclusion cannot be expressed as an aurena.at search link
+        result["search_web_url"] = build_search_web_url(
+            query=outcome["query_used"],
             auction_ids=auction_ids,
             category_ids=category_ids,
             brand_ids=brand_ids,
             provinces=provinces,
-        ),
-        "facets": facets,
-        "lots": items,
-    }
+        )
+    if resolved_categories:
+        result["categories_resolved"] = resolved_categories
+    if "local_filter" in outcome:
+        result["local_filter"] = outcome["local_filter"]
+    if outcome.get("notice"):
+        result["notice"] = outcome["notice"]
+    hint = result_hint(parsed, total)
+    if hint:
+        result["hint"] = hint
+    result["facets"] = facets
+    result["lots"] = lots
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -192,6 +373,7 @@ async def list_highlight_lots(
     limit: Annotated[int, Field(ge=1, le=48)] = 16,
     language: Annotated[LanguageCode, Field(description="de_DE or en_US.")] = "de_DE",
     include_extra_details: Annotated[bool, Field(description="Include full descriptions and all image URLs.")] = False,
+    include_images: Annotated[bool, Field(description="Add a primary_image_url to each lot (off by default to save context).")] = False,
 ) -> dict[str, Any]:
     """Browse Aurena's curated 'ending_soon' or 'featured' lots."""
     client = get_client()
@@ -204,13 +386,16 @@ async def list_highlight_lots(
         fetch, _get_lookup_maps(client, language)
     )
     lots = [
-        format_lot_summary(
-            item,
-            language=language,
-            categories_map=categories_map,
-            brands_map=brands_map,
-            auction_title=auction_titles.get(int(item.get("aid") or 0)),
-            include_extra_details=include_extra_details,
+        _slim_lot(
+            format_lot_summary(
+                item,
+                language=language,
+                categories_map=categories_map,
+                brands_map=brands_map,
+                auction_title=auction_titles.get(int(item.get("aid") or 0)),
+                include_extra_details=include_extra_details,
+            ),
+            images=include_images,
         )
         for item in res.get("items", [])
     ]
@@ -273,8 +458,8 @@ async def get_lot_details(
             include_extra_details=True,
             max_image_urls=8,
         )
-        if first_image_url is None and lot_dict.get("primary_image_url"):
-            first_image_url = lot_dict["primary_image_url"]
+        if first_image_url is None:
+            first_image_url = lot_dict.get("primary_image_url")
 
         if auction_summary:
             lot_dict["auction"] = {
@@ -303,7 +488,7 @@ async def get_lot_details(
             )
             lot_dict["cost_estimate_at_current_price"] = cost.model_dump()
 
-        enriched.append(lot_dict)
+        enriched.append(_slim_lot(lot_dict))  # extra.image_urls already lists the photos
 
     payload = {"count": len(enriched), "lots": enriched}
     if include_primary_image and first_image_url:
@@ -509,7 +694,7 @@ async def list_auctions(
 async def get_auction_details(
     auction_id: Annotated[int, Field(description="Numeric auction ID (Auktions-ID).")],
     language: Annotated[LanguageCode, Field(description="de_DE or en_US.")] = "de_DE",
-    include_lots_preview: Annotated[bool, Field(description="Also fetch the first 12 lots in this auction.")] = True,
+    lots_preview: Annotated[int, Field(ge=0, le=24, description="Also return the first N lots of this auction (0 = none). To find specific lots use search_lots(auction_ids=[id], query=...).")] = 0,
 ) -> dict[str, Any]:
     """Get full metadata for a specific auction, including Auktionskatalog PDF URLs, pickup/inspection schedule, location, contact, and bidding steps."""
     client = get_client()
@@ -533,9 +718,9 @@ async def get_auction_details(
         include_extra_details=True,
     )
 
-    if include_lots_preview:
+    if lots_preview:
         lot_res, (categories_map, brands_map, _) = await asyncio.gather(
-            client.search_lots(auction_ids=[auction_id], limit=12, sort="LOT_SEQUENCE", sort_order="ASC", language=language),
+            client.search_lots(auction_ids=[auction_id], limit=lots_preview, sort="LOT_SEQUENCE", sort_order="ASC", language=language),
             _get_lookup_maps(client, language),
         )
         detail["lots_preview"] = [
@@ -555,10 +740,10 @@ async def get_auction_details(
 
 
 def _compact_lot(lot: dict[str, Any]) -> dict[str, Any]:
-    """Lot summary without image URLs and repeated auction fields, for previews inside an auction."""
-    for key in ("primary_image_url", "primary_thumbnail_url", "auction_title", "auction_id"):
+    """Lot summary without image URLs, null values and repeated auction fields, for previews inside an auction."""
+    for key in ("auction_title", "auction_id"):
         lot.pop(key, None)
-    return lot
+    return _slim_lot(lot)
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -600,29 +785,37 @@ async def get_auction_images(
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def list_categories_and_brands(
+    query: Annotated[str | None, Field(description="Only list categories, brands and provinces whose name contains this text (German or English, e.g. 'comput', 'werkzeug'). Omit to list everything.")] = None,
     language: Annotated[LanguageCode, Field(description="de_DE or en_US.")] = "de_DE",
 ) -> dict[str, Any]:
-    """Return active Aurena category IDs, brand IDs, and Austrian province/shipping codes with lot counts."""
+    """Look up active Aurena category IDs, brand IDs and Austrian province/shipping codes with lot counts. Pass query to look things up by name instead of listing everything."""
     client = get_client()
     data = await client.get_categories_and_brands(language)
-    categories = [
-        {
-            "id": c["id"],
-            "name": localize_category_name(c["id"], pick_localized(c.get("names"), language), language),
-            "lots": c.get("lots", 0),
-        }
-        for c in data.get("categories", [])
+
+    categories: list[dict[str, Any]] = []
+    for c in data.get("categories", []):
+        name = localize_category_name(c["id"], pick_localized(c.get("names"), language), language)
+        if query and not name_matches(query, [name, *category_labels(c)]):
+            continue
+        categories.append({"id": c["id"], "name": name, "lots": c.get("lots", 0)})
+
+    brands: list[dict[str, Any]] = []
+    for b in data.get("brands", []):
+        name = pick_localized(b.get("names"), language)
+        if query and not name_matches(query, [name]):
+            continue
+        brands.append({"id": b["id"], "name": name, "lots": b.get("lots", 0)})
+
+    provinces = [
+        {"code": code, "name": name}
+        for code, name in PROVINCE_NAMES.items()
+        if not query or name_matches(query, [code, name])
     ]
-    brands = [
-        {"id": b["id"], "name": pick_localized(b.get("names"), language), "lots": b.get("lots", 0)}
-        for b in data.get("brands", [])
-    ]
-    return {
-        "language": language,
-        "categories": categories,
-        "brands": brands,
-        "provinces": [{"code": k, "name": v} for k, v in PROVINCE_NAMES.items()],
-    }
+    result: dict[str, Any] = {"language": language}
+    if query:
+        result["query"] = query
+    result.update(categories=categories, brands=brands, provinces=provinces)
+    return result
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -695,7 +888,7 @@ async def resource_lot_image(lot_id: int, index: int) -> bytes:
 @mcp.resource("aurena://auction/{auction_id}", mime_type="application/json")
 async def resource_auction(auction_id: int) -> str:
     """Live JSON representation of an Aurena auction including catalog PDF links."""
-    data = await get_auction_details(auction_id=auction_id, include_lots_preview=True)
+    data = await get_auction_details(auction_id=auction_id)
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 

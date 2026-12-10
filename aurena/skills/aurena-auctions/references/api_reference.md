@@ -29,3 +29,10 @@ The Aurena MCP server wraps Aurena's read-only facade at `https://webplatform-fa
 - Lot page: `https://www.aurena.at/posten/{lot_id}/{slug}`
 - Auction page: `https://www.aurena.at/auktion/{auction_id}/{slug}`
 - Search page: `https://www.aurena.at/suche?keywords=...&a=...&c=...&b=...&p=...`
+
+## Upstream Search Behaviour (measured Dec 2026)
+- A word matches whole index tokens only, case-insensitively: `NUC` does not find `NUC7i3BNH`, `nuc7` finds nothing, and `*` is ignored.
+- Whitespace-separated words are ANDed (`Mini PC` = 69 lots). `-`, `/`, `+` and `,` inside a word split it into tokens that are ORed (`Mini-PC` = 832 lots). `_` and `.` do not split.
+- A leading `-` is not an exclusion: it adds the word.
+- The `filter.auctions` facet of a search response lists every auction ID with matches (not capped); `exclude_auction_ids` is resolved from it, because the upstream only accepts an include list.
+- The MCP server normalises all of this in `aurena_mcp/search.py` (see the README's search syntax).

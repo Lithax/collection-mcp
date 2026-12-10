@@ -21,9 +21,11 @@ This skill teaches you how to query **aurena.at** cleanly using the read-only Au
 ## 2. Recommended Workflows
 
 ### A. Searching for Lots
-1. If you need category IDs, brand IDs, or Austrian province codes (`VIE`, `NOE`, `OOE`, `STMK`, `KTN`, `SBG`, `TIR`, `VBG`, `BGL`, `SHIP`), call `list_categories_and_brands` first.
-2. Call `search_lots` with `query`, optional filters (`provinces`, `category_ids`, `auction_ids`, `brand_ids`), and `sort` (`END_TIME`, `PRICE`, `BID_COUNT`, `LOT_SEQUENCE`).
-3. Keep `include_extra_details=false` during broad searches to save context tokens. Pass `include_extra_details=true` when the user wants full descriptions, all image URLs, or tax/fee codes.
+1. Filter by name instead of ID where you can: `category_names=["computers"]` accepts German or English names, partial is fine. For brand IDs, or to check what a name resolves to, call `list_categories_and_brands(query="comput")`: it filters by name, so you never need to dump the whole list. Province codes: `VIE`, `NOE`, `OOE`, `STMK`, `KTN`, `SBG`, `TIR`, `VBG`, `BGL`, `SHIP`.
+2. Call `search_lots` with `query`, optional filters (`provinces`, `category_names` / `category_ids`, `auction_ids`, `exclude_auction_ids`, `brand_ids`), and `sort` (`END_TIME`, `PRICE`, `BID_COUNT`, `LOT_SEQUENCE`).
+3. Query syntax. Every word must appear as a **whole word**: `NUC` does not find `NUC7i3BNH`. `-` and `/` just separate words (`Mini-PC` = `Mini PC`). Put `*` on a word for partial matches (`NUC*`, `*BNH`, `*7i3*`) and a leading `-` to exclude one (`-Wyse`). Partial and excluded words are checked locally against the lots the rest of the query matches, so pair them with a whole word or a filter (`category_names`, `auction_ids`, `provinces`). If that candidate set exceeds 2,400 lots the search falls back to whole words and says so in `notice`: narrow the filters and retry.
+4. Read the extra keys in the result: `query_used` (what was really searched), `categories_resolved` (what your category names mapped to), `local_filter` (partial/excluded words and how many lots were scanned), `hint` / `notice` (why there are few results, or why local matching was skipped) and `facets.matching_auctions` (auction IDs you can pass to `auction_ids` or `exclude_auction_ids`).
+5. Lots come without image URLs to save context. Add `include_images=true` for one `primary_image_url` per lot, or call `get_lot_images` for the actual photos. Keep `include_extra_details=false` during broad searches; pass `include_extra_details=true` when the user wants full descriptions, all image URLs, or tax/fee codes.
 
 ### B. Inspecting a Specific Lot & Viewing Photos Directly
 1. Call `get_lot_details` with `[lot_id]` to retrieve live bid state, end time, full description, parent auction metadata, `Auktionskatalog.pdf` links, and cost breakdown.
@@ -36,7 +38,8 @@ This skill teaches you how to query **aurena.at** cleanly using the read-only Au
    - `Auktionskatalog.pdf` / `Auction catalog.pdf` URLs (`documents`)
    - Inspection dates (`Besichtigung`) and pickup windows (`Abholung`)
    - Exact warehouse address, coordinates, contact phone/email, and bidding step increments (`bidding_steps`)
-3. Call `get_auction_images(auction_id=...)` to visually preview an auction's banner/highlight photos directly.
+3. `get_auction_details` returns no lot previews by default. Pass `lots_preview=N` (max 24) for the first N lots, or use `search_lots(auction_ids=[id], query=...)` to find specific lots in that auction.
+4. Call `get_auction_images(auction_id=...)` to visually preview an auction's banner/highlight photos directly.
 
 ## 3. Sharing Links With the User
 

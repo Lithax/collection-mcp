@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -38,6 +39,8 @@ ALLOWED_IMAGE_HOSTS = {
 }
 
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MiB safety cap per image
+
+SEARCH_PAGE_SIZE = 96  # the most lots upstream returns per search request
 
 
 class AurenaAPIError(RuntimeError):
@@ -192,6 +195,51 @@ class AurenaClient:
             payload["sort"] = sort
             payload["sortOrder"] = sort_order or "ASC"
         return await self.call_package(PKG_SEARCH_LOTS, payload)
+
+    async def auction_ids_excluding(
+        self,
+        exclude: list[int],
+        *,
+        auction_ids: list[int] | None = None,
+        query: str | None = None,
+        category_ids: list[int] | None = None,
+        brand_ids: list[int] | None = None,
+        provinces: list[str] | None = None,
+        language: str = "de_DE",
+    ) -> list[int]:
+        """Auction IDs to search in when some auctions must be left out.
+
+        Upstream can only filter by an include list, so the exclusion is turned into one: the auctions that
+        have matches for this query and filters (a one-lot probe returns them as a facet) minus the excluded
+        ones. Counts and pagination then stay exact. An empty result means nothing is left to search.
+        """
+        excluded = {int(a) for a in exclude}
+        if auction_ids:
+            return [int(a) for a in auction_ids if int(a) not in excluded]
+        probe = await self.search_lots(
+            query=query,
+            category_ids=category_ids,
+            brand_ids=brand_ids,
+            provinces=provinces,
+            limit=1,
+            language=language,
+        )
+        present = (probe.get("filter") or {}).get("auctions") or []
+        return [int(a) for a in present if int(a) not in excluded]
+
+    async def search_all_lots(
+        self, *, pool: int, concurrency: int = 5, **search_kwargs: Any
+    ) -> list[dict[str, Any]]:
+        """Every lot of a result set whose size (``pool``) is known, fetched page by page in upstream order."""
+        semaphore = asyncio.Semaphore(concurrency)
+
+        async def one_page(offset: int) -> list[dict[str, Any]]:
+            async with semaphore:
+                res = await self.search_lots(offset=offset, limit=SEARCH_PAGE_SIZE, **search_kwargs)
+            return res.get("items") or []
+
+        pages = await asyncio.gather(*(one_page(off) for off in range(0, max(0, pool), SEARCH_PAGE_SIZE)))
+        return [item for page in pages for item in page]
 
     async def get_ending_soon_lots(self, *, offset: int = 0, limit: int = 24, language: str = "de_DE") -> dict[str, Any]:
         return await self.call_package(
