@@ -5,7 +5,7 @@ server listed in `servers.json`.
 
 ## Run
     python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-    python router.py                      # http://127.0.0.1:8000/mcp
+    python router.py                      # http://172.17.0.1:10443/mcp by default (ROUTER_HOST, ROUTER_PORT)
     ROUTER_TRANSPORT=stdio python router.py   # for local stdio clients
 
 Env vars: `ROUTER_CONFIG`, `ROUTER_HOST`, `ROUTER_PORT`, and these limits (defaults in brackets):
@@ -21,6 +21,7 @@ Env vars: `ROUTER_CONFIG`, `ROUTER_HOST`, `ROUTER_PORT`, and these limits (defau
 | `ROUTER_MAX_SESSIONS` (16) | chat sessions kept open per server (least recently used closed first) |
 | `ROUTER_CALL_LOG` (off) | turns the call log on: `on` writes `<repo>/.collab/router-calls.log` (not `calls.log`: that name is the sandbox's per-project log), a path writes that file; `off` (also `0`, `false`, `no`, `none`) or unset leaves it off (see Call log) |
 | `ROUTER_CALL_LOG_MAX` (5000000) | bytes after which the log is moved to `<file>.1` and started again |
+| `ROUTER_SKILLS` (on) | `off` (also `0`, `false`, `no`, `none`) stops serving the router's own skill: no `skills/list`, no `read_skill` (see Skills) |
 
 ## Add servers from the command line
 Point the CLI at something that's already running; it works out the rest.
@@ -60,6 +61,7 @@ To try it: `python demo_upstream.py http 9000` in one terminal, then
 | `call_tool(server, tool, arguments)` | run it (text and images come back) |
 | `restart_server(server)` | drop every cached connection to it / kill a stdio process |
 | `forward(server, tools, enable)` | expose upstream tools directly as router tools (see below) |
+| `read_skill(name?)` | read a skill the router serves (see Skills); without a name it lists them. Absent with `ROUTER_SKILLS=off` |
 
 ## Forwarding: call upstream tools directly
 By default every upstream call is `call_tool(server, tool, arguments)`, preceded by a
@@ -90,11 +92,21 @@ whether a client picks that up mid-conversation is up to the client. If the new 
 reconnect the connector, or use static `expose`, which works with any client. Forwarded tools use
 the upstream's description and input schema; upstream output schemas are not forwarded. Results come
 back as content blocks, like `call_tool`: text (capped at `ROUTER_MAX_CHARS`) and images/audio
-untouched. Tested with fastmcp 4.1.x.
+untouched. Tested with fastmcp 4.1.6 and 4.2.8.
 
 Tests: `python -m pytest tests -q` (in-memory, uses `demo_upstream.py`), and
 `python tests/smoke_http.py` (starts the real router over HTTP). The `CancelledError`
 traceback the router prints on SIGTERM is not from forwarding; the original code does it too.
+
+## Skills: the router serves its own guide
+`skills/router/SKILL.md` is a short guide to using the router (tools, limits, sessions, what to do when something breaks). It says only what is true today, so it is edited together with the router code.
+
+- **Over MCP.** Clients that speak the MCP skills extension (SEP-2640: `skills/list`, `skills/get`) find it by themselves; it is also an ordinary resource, `skill://router/SKILL.md`. This needs fastmcp >= 4.2.8 (`SkillsDirectoryProvider`). With an older fastmcp the router logs that it is not serving skills over MCP and carries on.
+- **`read_skill(name?)`.** The same text for every other client; without a name it lists the skills. One line in the router's `instructions` points to it.
+- **Layout.** One folder per skill below `skills/`: `skills/<name>/SKILL.md`, the folder name being the skill's name. The files are re-read on every request, so an edit shows without a restart. Don't change them casually: some clients ask the user to approve a skill again when its files change.
+- `ROUTER_SKILLS=off` serves nothing over MCP and removes `read_skill`.
+
+Tests: `tests/test_skills.py` (in-memory; the checks that need fastmcp >= 4.2.8 are skipped on older versions) and `tests/smoke_http.py`, which also reads the skill over HTTP.
 
 ## Sessions: one upstream session per chat
 Some servers keep state per MCP session (the sandbox's `set_defaults` does). If every chat shared
