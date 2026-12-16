@@ -89,17 +89,17 @@ class Session:
 
 
 class SessionStore:
-    """Sessions per (sandbox name, sandbox id). In memory: a server restart starts fresh shells."""
+    """Sessions per (sandbox name, sandbox id, owner namespace). In memory: a server restart starts fresh shells."""
 
     def __init__(self) -> None:
-        self._s: dict[tuple[str, str], dict[str, Session]] = {}
+        self._s: dict[tuple[str, str, str], dict[str, Session]] = {}
         self._lock = threading.Lock()
 
-    def get(self, sandbox: str, sandbox_id: str, name: str, limit: int) -> Session:
+    def get(self, sandbox: str, sandbox_id: str, name: str, limit: int, owner_ns: str = "") -> Session:
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name or ""):
             raise SbxError("invalid session name: use 1-32 chars of letters, digits, '_' and '-'")
         with self._lock:
-            d = self._s.setdefault((sandbox, sandbox_id), {})
+            d = self._s.setdefault((sandbox, sandbox_id, owner_ns), {})
             if name not in d:
                 if len(d) >= limit:
                     raise SbxError(f"too many shell sessions in {sandbox!r} (max {limit}); "
@@ -107,15 +107,15 @@ class SessionStore:
                 d[name] = Session(name)
             return d[name]
 
-    def peek(self, sandbox: str, sandbox_id: str) -> list[Session]:
+    def peek(self, sandbox: str, sandbox_id: str, owner_ns: str = "") -> list[Session]:
         with self._lock:
-            return list(self._s.get((sandbox, sandbox_id), {}).values())
+            return list(self._s.get((sandbox, sandbox_id, owner_ns), {}).values())
 
-    def reset(self, sandbox: str, name: str | None = None) -> int:
-        """Drop one session (or all of a sandbox's). Returns how many were dropped."""
+    def reset(self, sandbox: str, name: str | None = None, owner_ns: str | None = None) -> int:
+        """Drop one session (or all of a sandbox's / namespace's). Returns how many were dropped."""
         n = 0
         with self._lock:
-            for key in [k for k in self._s if k[0] == sandbox]:
+            for key in [k for k in self._s if k[0] == sandbox and (owner_ns is None or k[2] == owner_ns)]:
                 d = self._s[key]
                 for sn in [x for x in d if name is None or x == name]:
                     del d[sn]

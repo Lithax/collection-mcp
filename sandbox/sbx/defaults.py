@@ -295,13 +295,14 @@ class SessionDefaults:
 
 
 class DefaultsStore:
-    """One SessionDefaults per MCP session (weakly held, so closed sessions disappear on their own)."""
+    """One SessionDefaults per MCP session (or per router handle when authenticated)."""
 
     def __init__(self, admin_input: Mapping[str, Any] | None = None, admin_output: Mapping[str, Any] | None = None,
                  *, adopt_created: bool = False):
         self._admin = (dict(admin_input or {}), dict(admin_output or {}))
         self.adopt_created = adopt_created
         self._sessions: "weakref.WeakKeyDictionary[Any, SessionDefaults]" = weakref.WeakKeyDictionary()
+        self._handles: dict[tuple[str, str, str], SessionDefaults] = {}
         self._global = SessionDefaults(*self._admin)      # calls that arrive without a session (tests, tools run directly)
         self._lock = threading.Lock()
 
@@ -314,12 +315,27 @@ class DefaultsStore:
                 sd = self._sessions[key] = SessionDefaults(*self._admin)
             return sd
 
+    def for_handle(self, identity: str, connection: str, handle: str) -> SessionDefaults:
+        hk = (identity, connection, handle)
+        with self._lock:
+            sd = self._handles.get(hk)
+            if sd is None:
+                if len(self._handles) >= 512:
+                    oldest = next(iter(self._handles))
+                    del self._handles[oldest]
+                sd = self._handles[hk] = SessionDefaults(*self._admin)
+            return sd
+
+    def ephemeral(self) -> SessionDefaults:
+        """Read-only server defaults only, never stored or shared across calls without a handle."""
+        return SessionDefaults(*self._admin)
+
     def current(self) -> SessionDefaults:
         return _ACTIVE.get() or self._global
 
     def forget_sandbox(self, name: str) -> None:
         with self._lock:
-            everyone = [self._global, *self._sessions.values()]
+            everyone = [self._global, *self._sessions.values(), *self._handles.values()]
         for sd in everyone:
             sd.forget_sandbox(name)
 

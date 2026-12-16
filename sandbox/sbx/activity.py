@@ -198,7 +198,7 @@ class ActivityLog:
 
     def note(self, mounts: Iterable[Any], workdir: str, *, tool: str, sandbox: str, args: dict[str, Any],
              paths: list[str], outcome: str, ms: float, session: Any = None,
-             now: dt.datetime | None = None) -> bool:
+             caller_tag: str | None = None, now: dt.datetime | None = None) -> bool:
         """Append a line for the call to every writable mapping it touched. A call that touched none, and nothing in a
         .collab folder, goes to the fallback mapping if one is configured. Returns whether a line was written."""
         if not self.enabled:
@@ -222,6 +222,7 @@ class ActivityLog:
                 if fb is not None:
                     targets[posixpath.normpath(fb.guest)] = fb
             wrote = False
+            tag = caller_tag if caller_tag else self.tag(session)
             for base, mount in targets.items():
                 def rel(p: str, base: str = base) -> str:
                     gp = guest_path(workdir, p)
@@ -229,7 +230,7 @@ class ActivityLog:
                         return "."
                     return posixpath.relpath(gp, base) if gp.startswith(base.rstrip("/") + "/") else gp
 
-                line = format_line(self.tag(session), tool, sandbox, summarize(args, rel, self.scrub), outcome, ms, now)
+                line = format_line(tag, tool, sandbox, summarize(args, rel, self.scrub), outcome, ms, now)
                 wrote = self._append(Path(mount.host), line) or wrote
             return wrote
         except Exception as e:  # noqa: BLE001

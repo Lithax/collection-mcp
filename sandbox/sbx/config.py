@@ -37,6 +37,10 @@ class ServerCfg:
     auth_token_env: str = "SANDBOX_MCP_TOKEN"
     no_auth: bool = False
     state_dir: str = ""                     # default: $XDG_STATE_HOME/sandbox-mcp
+    router_public_key: str = ""             # Ed25519 PEM from `python router.py auth public-key`
+    router_public_key_file: str = ""        # path to Ed25519 PEM file
+    router_audience: str = "sandbox"        # expected `aud` claim on X-Router-Identity assertions
+    require_assertion: bool = False         # true = refuse calls without a signed router identity assertion
 
 
 @dataclass
@@ -224,6 +228,7 @@ class Config:
     shell: dict[str, Any] = field(default_factory=dict)        # raw [shell.*] tables, see finalize()
     profiles: dict[str, Any] = field(default_factory=dict)
     mounts: dict[str, Any] = field(default_factory=dict)       # [mounts.NAME] host / guest / mode, see finalize()
+    identities: dict[str, Any] = field(default_factory=dict)   # [identities.NAME] per-identity policy ceilings
     # ---- derived (not settable from the config file) ----
     config_path: str = ""
     shell_host: shellcore.Config | None = None
@@ -231,6 +236,51 @@ class Config:
 
     def backend_enabled(self, name: str) -> bool:
         return bool(getattr(self, name).enabled)
+
+
+IDENTITY_KEYS = {
+    "mounts",
+    "allowed_mounts",
+    "max_sandboxes",
+    "allow_outbound",
+    "allow_ports",
+    "allow_mount_requests",
+    "profiles",
+    "host_access",
+    "visible_owners",
+}
+
+
+def check_identity(name: str, body: Any, cfg: Config) -> dict[str, Any]:
+    if not isinstance(body, dict):
+        raise ConfigError(f"[identities.{name}] must be a table")
+    out: dict[str, Any] = {}
+    for k, v in body.items():
+        where = f"[identities.{name}] {k}"
+        if k not in IDENTITY_KEYS:
+            raise ConfigError(f"unknown setting {where} (allowed: {', '.join(sorted(IDENTITY_KEYS))})")
+        if k in ("mounts", "allowed_mounts"):
+            vals = _coerce(v, list[str], where)
+            for m in vals:
+                if m not in cfg.mounts:
+                    raise ConfigError(f"{where}: unknown mount {m!r}")
+            out[k] = vals
+        elif k == "profiles":
+            vals = _coerce(v, list[str], where)
+            for p in vals:
+                if p not in cfg.profiles:
+                    raise ConfigError(f"{where}: unknown profile {p!r}")
+            out[k] = vals
+        elif k == "visible_owners":
+            out[k] = _coerce(v, list[str], where)
+        elif k == "max_sandboxes":
+            iv = _coerce(v, int, where)
+            if iv <= 0:
+                raise ConfigError(f"{where} must be positive")
+            out[k] = iv
+        else:
+            out[k] = _coerce(v, bool, where)
+    return out
 
 
 # ------------------------------------------------------------------- generic loader
@@ -457,6 +507,7 @@ def finalize(cfg: Config) -> Config:
         raise ConfigError(f"[collab] fallback = {fb!r} must name a writable mapping (declare it under [mounts.{fb}] "
                           "with mode = \"rw\")")
     cfg.collab.fallback = fb
+    cfg.identities = {n: check_identity(n, b, cfg) for n, b in cfg.identities.items()}
 
     # ---- shell: [shell.<section>] tables use shell_mcp's own keys -----------------------------
     updates = shellcore.apply_schema(cfg.shell, "shell.")

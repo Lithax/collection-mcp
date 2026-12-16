@@ -76,6 +76,7 @@ class Record:
     expires_at: float = 0.0          # 0 = never
     data: dict[str, Any] = field(default_factory=dict)   # backend-private (runtime ids, ssh keys, ...)
     error: str = ""
+    owner: str = ""                  # router identity that owns this sandbox ("" = legacy/local)
 
     @property
     def runtime_name(self) -> str:

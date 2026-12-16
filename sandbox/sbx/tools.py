@@ -33,6 +33,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import activity as act
+from . import auth as authlib
 from . import defaults as dfl
 from . import shellcore as sc
 from .backends.base import ExecRequest
@@ -135,11 +136,19 @@ class Hub:
                            "set_defaults(input={\"sandbox\": NAME}).")
         return name
 
+    def caller(self) -> authlib.Caller:
+        return authlib.current_caller()
+
+    def owner_ns(self) -> str:
+        c = self.caller()
+        return c.conn_key if c.authenticated else ""
+
     # -- targets --------------------------------------------------------------------
     def target(self, name: str | None) -> Target:
+        caller = self.caller()
         name = name or self.cfg.tools.default_sandbox
         if not name:
-            names = [r.name for r in self.mgr.reg.list()]
+            names = [r.name for r in self.mgr.visible_records(caller)]
             raise SbxError("no sandbox specified and no default is configured. "
                            + (f"Existing sandboxes: {', '.join(names)}. Pass `sandbox`, or set a default once with "
                               "set_defaults(input={\"sandbox\": NAME})." if names else
@@ -147,8 +156,10 @@ class Hub:
         if name == "host":
             if not self.cfg.host.enabled:
                 raise SbxError("the host target is disabled; use a sandbox")
+            if caller.authenticated and not self.mgr.policy_for(caller.identity).get("host_access", False):
+                raise SbxError(f"the host target is not permitted for identity {caller.identity!r}")
             return Target("host", "host")
-        return Target("sandbox", name, self.mgr.get(name))
+        return Target("sandbox", name, self.mgr.get_for(name, caller))
 
     def guest_roots(self, spec) -> list[str]:
         """Directories the file/shell tools may use inside a sandbox: its workdir, [fs] guest_roots, and every
@@ -219,9 +230,11 @@ class Hub:
             if t.kind != "sandbox":
                 return
             spec = t.rec.spec
+            caller = self.caller()
             self.activity.note(spec.mounts, spec.workdir, tool=tool, sandbox=t.name, args=args,
                                paths=act.paths_of(args) if paths is None else paths, outcome=outcome, ms=ms,
-                               session=self.defaults.current())
+                               session=self.defaults.current(),
+                               caller_tag=(caller.log_tag if caller.authenticated else None))
         except Exception:  # noqa: BLE001 - the log must never fail a call
             pass
 
@@ -338,20 +351,29 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
         """Show which sandbox backends (docker, lxc, qemu) are enabled and working here, which network modes
         each supports, their limitations, and the configured resource ceilings."""
         lim = cfg.limits
+        caller = hub.caller()
+        pol = mgr.policy_for(caller.identity) if caller.authenticated else {}
+        eff_max_sb = min(lim.max_sandboxes, pol.get("max_sandboxes", lim.max_sandboxes))
+        eff_outbound = lim.allow_outbound and pol.get("allow_outbound", True)
+        eff_ports = lim.allow_ports and pol.get("allow_ports", True)
+        eff_mount_req = lim.allow_mount_requests and pol.get("allow_mount_requests", True)
+        profiles = [p for p in sorted(cfg.profiles) if "profiles" not in pol or p in pol["profiles"]]
+        allowed_mounts = set(pol["allowed_mounts"]) if "allowed_mounts" in pol else set(cfg.mounts)
         return hub.dump({
             "backends": mgr.backends_info(),
             "defaults": {"backend": cfg.sandbox.backend, "network": cfg.sandbox.network, "cpus": cfg.sandbox.cpus,
                          "memory_mb": cfg.sandbox.memory_mb, "disk_mb": cfg.sandbox.disk_mb,
                          "ttl_seconds": cfg.sandbox.ttl_seconds, "workdir": cfg.sandbox.workdir},
-            "ceilings": {"max_sandboxes": lim.max_sandboxes, "max_cpus": lim.max_cpus,
+            "ceilings": {"max_sandboxes": eff_max_sb, "max_cpus": lim.max_cpus,
                          "max_memory_mb": lim.max_memory_mb, "max_disk_mb": lim.max_disk_mb,
                          "max_pids": lim.max_pids, "max_ttl_seconds": lim.max_ttl_seconds,
-                         "network_access": lim.allow_outbound, "published_ports": lim.allow_ports,
+                         "network_access": eff_outbound, "published_ports": eff_ports,
                          "host_port_range": [lim.host_port_min, lim.host_port_max]},
-            "profiles": sorted(cfg.profiles),
+            "profiles": profiles,
             "requestable_folder_mappings": (
-                {n: {"guest": m["guest"], "mode": m["mode"]} for n, m in sorted(cfg.mounts.items())}
-                if lim.allow_mount_requests else "not enabled: the administrator attaches mappings to new sandboxes"),
+                {n: {"guest": m["guest"], "mode": m["mode"]}
+                 for n, m in sorted(cfg.mounts.items()) if n in allowed_mounts}
+                if eff_mount_req else "not enabled: the administrator attaches mappings to new sandboxes"),
         })
 
     @tool(read_only=False)
@@ -379,13 +401,15 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
         overrides = {"profile": profile, "backend": backend, "image": image, "cpus": cpus, "memory_mb": memory_mb,
                      "disk_mb": disk_mb, "pids": pids, "network": network, "ports": ports, "env": env,
                      "mounts": mounts, "ttl_seconds": ttl_seconds, "workdir": workdir}
-        spec = await anyio.to_thread.run_sync(mgr.resolve_spec, overrides)
+        caller = hub.caller()
+        owner = caller.identity if caller.authenticated else ""
+        spec = await anyio.to_thread.run_sync(functools.partial(mgr.resolve_spec, overrides, owner=owner))
         lim = cfg.limits
         if ((spec.network != "none" and lim.confirm_outbound) or (spec.ports and lim.confirm_ports)
                 or (mounts and lim.confirm_mounts)):           # mappings the ADMIN attached need no prompt
             await confirm(ctx, "An AI agent wants to create a sandbox with:\n- " + "\n- ".join(mgr.risks(spec))
                           + f"\n\nbackend={spec.backend} image={spec.image} network={spec.network}")
-        rec = await anyio.to_thread.run_sync(mgr.create, name, overrides, start)
+        rec = await anyio.to_thread.run_sync(functools.partial(mgr.create, name, overrides, start, owner=owner))
         hub.forget(rec.name)
         hub.activity.prepare(rec.spec.mounts)
         d = await anyio.to_thread.run_sync(mgr.describe, rec)
@@ -393,7 +417,8 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
             d["warning"] = ("this image has no python3, which read_file, write_file, edit_file, grep and the other "
                             "file tools run on (run_command and transfer_files still work). Recreate the sandbox "
                             "with an image that has it, e.g. image=\"python:3.12-slim\".")
-        if hub.defaults.adopt_created and hub.defaults.current().adopt(rec.name, server_default=cfg.tools.default_sandbox):
+        if ((not caller.authenticated or caller.handle) and hub.defaults.adopt_created
+                and hub.defaults.current().adopt(rec.name, server_default=cfg.tools.default_sandbox)):
             d["note"] = "now your default sandbox: omit `sandbox` to use it"
         return hub.dump(d)
 
@@ -401,8 +426,9 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
     def sandbox_list() -> str:
         """List sandboxes with their state, limits, network and time left."""
         mgr.reap_expired()
+        caller = hub.caller()
         rows = []
-        for rec in mgr.reg.list():
+        for rec in mgr.visible_records(caller):
             d = mgr.describe(rec, live=False)
             try:
                 d["runtime_state"] = mgr.status(rec) if rec.state != "creating" else "creating"
@@ -415,28 +441,31 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
     def sandbox_info(name: SandboxName = None) -> str:
         """Detailed state of one sandbox: limits, network, ports, folder mappings (a 'rw' mapping is real
         files on the user's machine), IP, live resource usage."""
-        return hub.dump(mgr.describe(mgr.get(hub.sandbox_name(name))))
+        return hub.dump(mgr.describe(mgr.get_for(hub.sandbox_name(name), hub.caller())))
 
     @tool(read_only=False)
     def sandbox_start(name: SandboxName = None) -> str:
         """Start a stopped sandbox (its files are kept)."""
-        name = hub.sandbox_name(name)
-        rec = mgr.start(name)
-        hub.sessions.reset(name)
+        sname = hub.sandbox_name(name)
+        mgr.get_for(sname, hub.caller())
+        rec = mgr.start(sname)
+        hub.sessions.reset(sname)
         hub.activity.prepare(rec.spec.mounts)
         return hub.dump(mgr.describe(rec))
 
     @tool(read_only=False)
     def sandbox_stop(name: SandboxName = None) -> str:
         """Stop a sandbox but keep its disk. Use sandbox_start to resume."""
-        name = hub.sandbox_name(name)
-        mgr.stop(name)
-        hub.sessions.reset(name)
-        return f"stopped {name}"
+        sname = hub.sandbox_name(name)
+        mgr.get_for(sname, hub.caller())
+        mgr.stop(sname)
+        hub.sessions.reset(sname)
+        return f"stopped {sname}"
 
     @tool(read_only=False, destructive=True)
     def sandbox_destroy(name: Annotated[str, Field(description="Sandbox name.")]) -> str:
         """Destroy a sandbox and everything in it. This cannot be undone."""
+        mgr.get_for(name, hub.caller())
         mgr.destroy(name)
         hub.forget(name)
         hub.defaults.forget_sandbox(name)           # a default pointing at it would only produce errors now
@@ -446,9 +475,10 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
     def sandbox_extend(seconds: Annotated[int, Field(description="Make it live this many more seconds from now.", ge=1)],
                        name: SandboxName = None) -> str:
         """Extend a sandbox's time limit (never beyond the server's maximum lifetime)."""
-        name = hub.sandbox_name(name)
-        rec = mgr.extend(name, seconds)
-        return f"{name} now expires in {int(rec.expires_at - mgr.reg.now())}s"
+        sname = hub.sandbox_name(name)
+        mgr.get_for(sname, hub.caller())
+        rec = mgr.extend(sname, seconds)
+        return f"{sname} now expires in {int(rec.expires_at - mgr.reg.now())}s"
 
     @tool(read_only=True)
     def image_list(backend: BackendName = None) -> str:
@@ -704,7 +734,7 @@ def register_shell_tools(mcp: FastMCP, hub: Hub) -> None:
         sess = None
         note = ""
         if rt.kind == "sandbox" and c.session_enabled:
-            sess = hub.sessions.get(tgt.name, tgt.rec.id, session, c.session_max)
+            sess = hub.sessions.get(tgt.name, tgt.rec.id, session, c.session_max, owner_ns=hub.owner_ns())
         if rt.kind == "host":
             real_cwd = sc.resolve_cwd(rt.engine.guard, cwd or ".", c.roots)
         elif cwd is None and sess is not None and sess.cwd:
@@ -800,7 +830,7 @@ def register_shell_tools(mcp: FastMCP, hub: Hub) -> None:
         tgt = hub.target(sandbox)
         if tgt.kind != "sandbox":
             raise ShellError("sessions only exist for sandbox targets")
-        n = hub.sessions.reset(tgt.name, session)
+        n = hub.sessions.reset(tgt.name, session, owner_ns=hub.owner_ns())
         return f"reset {n} session(s) in {tgt.name}"
 
     @tool(read_only=True)
@@ -843,7 +873,7 @@ def register_shell_tools(mcp: FastMCP, hub: Hub) -> None:
             info["sessions"] = {"enabled": c.session_enabled, "max": c.session_max, "open": [
                 {"name": x.name, "cwd": x.cwd or c.roots[0], "env_changed": sorted(x.env_set),
                  "env_unset": sorted(x.env_unset), "commands": x.runs}      # names only, never values
-                for x in hub.sessions.peek(tgt.name, tgt.rec.id)]}
+                for x in hub.sessions.peek(tgt.name, tgt.rec.id, owner_ns=hub.owner_ns())]}
         return hub.dump(info)
 
 
@@ -854,14 +884,27 @@ def register_defaults_tools(mcp: FastMCP, hub: Hub) -> None:
     touch no sandbox and no file, so they are annotated read-only (no confirmation prompts for them)."""
     tool, audit = make_tool(mcp), hub.audit
 
+    def _require_handle_if_authenticated() -> authlib.Caller:
+        caller = hub.caller()
+        if caller.authenticated and not caller.handle:
+            raise dfl.DefaultsError(
+                "no chat handle: call the router's `open()` tool first and pass its `handle` "
+                "(without a handle, defaults cannot be stored)"
+            )
+        return caller
+
     def set_defaults(
         input: Annotated[dict[str, Any] | None, Field(description="Argument defaults.")] = None,  # noqa: A002
         output: Annotated[dict[str, Any] | None, Field(description="Result options.")] = None,
         reset: Annotated[bool, Field(description="Clear what you set first.")] = False,
     ) -> str:
+        caller = _require_handle_if_authenticated()
         sd = hub.defaults.current()
+        host_allowed = hub.cfg.host.enabled and (
+            not caller.authenticated or hub.mgr.policy_for(caller.identity).get("host_access", False)
+        )
         try:
-            sd.apply(input, output, reset=reset, host_enabled=hub.cfg.host.enabled)
+            sd.apply(input, output, reset=reset, host_enabled=host_allowed)
         except SbxError as e:
             audit.log({"tool": "set_defaults", "ok": False, "error": str(e)[:300]})
             raise
@@ -869,7 +912,7 @@ def register_defaults_tools(mcp: FastMCP, hub: Hub) -> None:
         audit.log({"tool": "set_defaults", "ok": True, "reset": reset, **mine})       # the state after this call
         msg = "ok " + json.dumps({k: v for k, v in mine.items() if v}, separators=(",", ":"))
         name = mine["input"].get("sandbox")
-        if name and name != "host" and name not in {r.name for r in hub.mgr.reg.list()}:
+        if name and name != "host" and name not in {r.name for r in hub.mgr.visible_records(caller)}:
             msg += f"\nnote: no sandbox named {name!r} exists yet (create it with sandbox_create)"
         return msg
 
@@ -879,4 +922,5 @@ def register_defaults_tools(mcp: FastMCP, hub: Hub) -> None:
     @tool(read_only=True)
     def show_defaults() -> str:
         """Show the defaults in effect for this session."""
+        _require_handle_if_authenticated()
         return hub.dump(dfl.describe(hub.defaults.current()))

@@ -1,2 +1,4 @@
 fastmcp>=4.2.8
-pyjwt[crypto]>=2.8  # identities and ACL tokens (rauth.py)
+pyjwt[crypto]>=2.8  # identities, ACL tokens, and identity assertions (rauth.py)
+jsonschema>=4.20    # argument validation in router.call()
+websockets>=13      # WebSocket /events refresh stream

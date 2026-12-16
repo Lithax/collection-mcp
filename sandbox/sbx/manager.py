@@ -7,6 +7,7 @@ import posixpath
 import re
 from typing import Any
 
+from . import auth as authlib
 from . import mounts as mountslib
 from .backends import make_backend
 from .backends.base import Backend, ExecRequest, Mount, PortMap, Record, Spec
@@ -37,6 +38,28 @@ class Manager:
         self.audit = audit
         self.reg = Registry(cfg.server.state_dir)
         self._backends: dict[str, Backend] = {}
+
+    def policy_for(self, owner: str | None) -> dict[str, Any]:
+        if not owner or owner == "local":
+            return {}
+        return self.cfg.identities.get(owner, {})
+
+    def can_access(self, rec: Record, caller: authlib.Caller) -> bool:
+        if not caller.authenticated:
+            return rec.owner in ("", "local")
+        if rec.owner == caller.identity:
+            return True
+        pol = self.policy_for(caller.identity)
+        return rec.owner in (pol.get("visible_owners") or ())
+
+    def visible_records(self, caller: authlib.Caller) -> list[Record]:
+        return [r for r in self.reg.list() if self.can_access(r, caller)]
+
+    def get_for(self, name: str, caller: authlib.Caller) -> Record:
+        rec = self.get(name)
+        if not self.can_access(rec, caller):
+            raise SbxError(f"no such sandbox: {name!r} (use sandbox_list)")
+        return rec
 
     # ------------------------------------------------------------------ backends
     def backend(self, name: str) -> Backend:
@@ -128,20 +151,24 @@ class Manager:
             raise SbxError("two folder mappings use the same path inside the sandbox")
         return mountslib.in_mount_order(out)
 
-    def resolve_spec(self, overrides: dict[str, Any] | None = None) -> Spec:
-        """defaults < profile < explicit request, then validated against backend capabilities and [limits]."""
+    def resolve_spec(self, overrides: dict[str, Any] | None = None, owner: str | None = None) -> Spec:
+        """defaults < profile < explicit request, then validated against backend capabilities, [limits], and [identities.*]."""
         o = {k: v for k, v in (overrides or {}).items() if v is not None}
         cfg, lim, d = self.cfg, self.cfg.limits, self.cfg.sandbox
+        pol = self.policy_for(owner)
         profile_name = o.pop("profile", None) or d.profile
         prof: dict[str, Any] = {}
         if profile_name:
             if profile_name not in cfg.profiles:
                 raise SbxError(f"unknown profile {profile_name!r} (available: {', '.join(cfg.profiles) or 'none'})")
+            if "profiles" in pol and profile_name not in pol["profiles"]:
+                raise SbxError(f"profile {profile_name!r} is not allowed for identity {owner!r}")
             prof = cfg.profiles[profile_name]
         unknown = set(o) - set(PROFILE_KEYS)
         if unknown:
             raise SbxError(f"unknown option(s): {', '.join(sorted(unknown))}")
-        if "mounts" in o and not lim.allow_mount_requests:
+        allow_mount_requests = lim.allow_mount_requests and pol.get("allow_mount_requests", True)
+        if "mounts" in o and not allow_mount_requests:
             if o["mounts"]:
                 raise SbxError("choosing folder mappings is not enabled on this server; the administrator attaches "
                                "them to new sandboxes ([sandbox] mounts, a profile, or --mount)")
@@ -170,8 +197,14 @@ class Manager:
             raise SbxError(f"network must be one of {', '.join(NETWORKS)}")
         if network not in be.networks:
             raise SbxError(f"{backend} does not support network={network!r} (supports: {', '.join(be.networks)})")
-        if network == "outbound" and not lim.allow_outbound:
-            raise SbxError("network access is disabled ([limits] allow_outbound = false)")
+        allow_outbound = lim.allow_outbound and pol.get("allow_outbound", True)
+        if network == "outbound" and not allow_outbound:
+            raise SbxError("network access is disabled" if not lim.allow_outbound
+                           else f"network access is not allowed for identity {owner!r}")
+        allow_ports = lim.allow_ports and pol.get("allow_ports", True)
+        if ports_raw and not allow_ports:
+            raise SbxError("publishing ports is disabled" if not lim.allow_ports
+                           else f"publishing ports is not allowed for identity {owner!r}")
         if not re.fullmatch(r"/[A-Za-z0-9._/-]+", workdir) or workdir == "/" or ".." in workdir.split("/"):
             raise SbxError("workdir must be an absolute path (letters, digits, . _ - /) other than /")
         if not 0.1 <= spec.cpus <= lim.max_cpus:
@@ -194,7 +227,20 @@ class Manager:
                 raise SbxError(f"invalid environment variable name {k!r}")
             if not isinstance(v, str) or "\n" in v or "\x00" in v or len(v.encode()) > lim.max_env_value_bytes:
                 raise SbxError(f"invalid value for {k} (single line, at most {lim.max_env_value_bytes} bytes)")
-        spec.mounts = self.resolve_mounts(list(pick("mounts")))
+        if "mounts" in o:
+            mount_names = list(o["mounts"])
+        elif "mounts" in prof:
+            mount_names = list(prof["mounts"])
+        elif "mounts" in pol:
+            mount_names = list(pol["mounts"])
+        else:
+            mount_names = list(d.mounts)
+        if "allowed_mounts" in pol:
+            allowed_set = set(pol["allowed_mounts"])
+            bad_m = [m for m in mount_names if m not in allowed_set]
+            if bad_m:
+                raise SbxError(f"folder mapping(s) {', '.join(bad_m)} are not allowed for identity {owner!r}")
+        spec.mounts = self.resolve_mounts(mount_names)
         spec.ports = self.parse_ports(list(ports_raw), network)
         if spec.ports and network not in be.ports_networks:
             raise SbxError(f"{backend} can publish ports only with network in: "
@@ -220,9 +266,10 @@ class Manager:
         return out
 
     # ------------------------------------------------------------------ lifecycle
-    def create(self, name: str | None, overrides: dict[str, Any] | None, start: bool = True) -> Record:
+    def create(self, name: str | None, overrides: dict[str, Any] | None, start: bool = True,
+               owner: str = "") -> Record:
         self.reap_expired()
-        spec = self.resolve_spec(overrides)
+        spec = self.resolve_spec(overrides, owner=owner)
         be = self.backend(spec.backend)
         ok, detail = be.available()
         if not ok:
@@ -232,8 +279,15 @@ class Manager:
             name = validate_name(name) if name else f"sb-{rid}"
             if self.reg.exists(name):
                 raise SbxError(f"a sandbox named {name!r} already exists")
-            if len(self.reg.list()) >= self.cfg.limits.max_sandboxes:
+            all_recs = self.reg.list()
+            if len(all_recs) >= self.cfg.limits.max_sandboxes:
                 raise SbxError(f"sandbox limit reached ({self.cfg.limits.max_sandboxes}); destroy one first")
+            if owner and owner != "local":
+                pol = self.policy_for(owner)
+                id_max = min(self.cfg.limits.max_sandboxes, pol.get("max_sandboxes", self.cfg.limits.max_sandboxes))
+                owned = [r for r in all_recs if r.owner == owner]
+                if len(owned) >= id_max:
+                    raise SbxError(f"sandbox limit reached for identity {owner!r} ({id_max}); destroy one first")
             taken = self.reg.used_host_ports()
             for p in spec.ports:
                 if not p.host:
@@ -244,7 +298,7 @@ class Manager:
                 taken.add(p.host)
             now = self.reg.now()
             rec = Record(name=name, id=rid, backend=spec.backend, spec=spec, state="creating", created_at=now,
-                         expires_at=(now + spec.ttl_seconds) if spec.ttl_seconds else 0.0)
+                         expires_at=(now + spec.ttl_seconds) if spec.ttl_seconds else 0.0, owner=owner)
             self.reg.save(rec)
         try:
             with self.reg.lock(name):
@@ -259,9 +313,9 @@ class Manager:
             except Exception as e2:  # noqa: BLE001
                 log.warning("cleanup of failed sandbox %s: %s", name, e2)
             self.reg.delete(name)
-            self._audit("sandbox_create_failed", sandbox=name, error=str(e)[:300])
+            self._audit("sandbox_create_failed", sandbox=name, owner=owner or "local", error=str(e)[:300])
             raise
-        self._audit("sandbox_create", sandbox=name, backend=spec.backend, image=spec.image,
+        self._audit("sandbox_create", sandbox=name, owner=owner or "local", backend=spec.backend, image=spec.image,
                     network=spec.network, ports=[str(p) for p in spec.ports],
                     mounts=[f"{m.host}->{m.guest}:{m.mode}" for m in spec.mounts], cpus=spec.cpus,
                     memory_mb=spec.memory_mb, ttl=spec.ttl_seconds)
@@ -350,6 +404,7 @@ class Manager:
         s = rec.spec
         d: dict[str, Any] = {
             "name": rec.name, "backend": rec.backend, "image": s.image, "state": rec.state,
+            "owner": rec.owner or "local",
             "cpus": s.cpus, "memory_mb": s.memory_mb, "disk_mb": s.disk_mb, "pids": s.pids,
             "network": s.network, "ports": [str(p) for p in s.ports], "workdir": s.workdir,
             "mounts": [mountslib.describe(m) for m in s.mounts],

@@ -14,10 +14,12 @@ class Visibility:
     def __init__(self) -> None:
         self._leases: dict[str, dict[tuple[str, str], tuple[float, float]]] = {}  # key -> tool -> (expiry, ttl)
         self._calls: dict[tuple[str, str, str], int] = {}  # proxied calls, for the once-only hint
+        self._hinted: set[tuple[str, str, str]] = set()
 
     def clear(self) -> None:
         self._leases.clear()
         self._calls.clear()
+        self._hinted.clear()
 
     def lease(self, key: str, server: str, tool: str, ttl: float) -> None:
         self._leases.setdefault(key, {})[(server, tool)] = (time.monotonic() + ttl, ttl)
@@ -42,6 +44,14 @@ class Visibility:
         now = time.monotonic()
         return {t for items in self._leases.values() for (s, t), (exp, _) in items.items() if s == server and exp > now}
 
+    def nearest_expiry_ms(self, key: str) -> int | None:
+        """Milliseconds until the soonest active lease for `key` expires, or None if none."""
+        now = time.monotonic()
+        rem = [exp - now for exp, _ in self._leases.get(key, {}).values() if exp > now]
+        if not rem:
+            return None
+        return max(1, int(min(rem) * 1000))
+
     def purge(self) -> set[str]:
         """Drop lapsed leases; returns the connections whose list changed."""
         now, changed = time.monotonic(), set()
@@ -57,3 +67,11 @@ class Visibility:
         n = self._calls.get((key, server, tool), 0) + 1
         self._calls[(key, server, tool)] = n
         return n
+
+    def mark_hinted(self, key: str, server: str, tool: str) -> bool:
+        """Record that the once-only expose hint was shown. Returns True only the first time."""
+        k = (key, server, tool)
+        if k in self._hinted:
+            return False
+        self._hinted.add(k)
+        return True

@@ -12,8 +12,9 @@ import threading
 import time
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
-from . import __version__, defaults as dfl, shellcore as sc
+from . import __version__, auth as authlib, defaults as dfl, shellcore as sc
 from .config import SAMPLE_CONFIG, Config, add_cli_args, build_config, default_config_path, effective
 from .errors import ConfigError, SbxError
 from .manager import Manager
@@ -62,15 +63,22 @@ def instructions(cfg: Config) -> str:
 
 
 class SbxMCP(FastMCP):
-    """FastMCP that fills omitted arguments from the caller's session defaults.
+    """FastMCP that authenticates optional router assertions and fills omitted arguments from the caller's defaults.
 
     This happens in call_tool, before argument validation, because only here is the raw dict the model sent
     still available: afterwards "omitted" and "explicitly passed the default value" look the same, and tools
     would need a sentinel on every parameter to tell them apart. Tool signatures stay untouched."""
 
-    def __init__(self, *args, store: dfl.DefaultsStore, **kwargs):
+    def __init__(self, *args, store: dfl.DefaultsStore, server_cfg: Any = None, **kwargs):
         self._store = store
+        self._server_cfg = server_cfg
         super().__init__(*args, **kwargs)
+
+    def _req_ctx(self) -> Any:
+        try:
+            return self.get_context().request_context
+        except Exception:  # noqa: BLE001
+            return None
 
     def _session_defaults(self) -> dfl.SessionDefaults:
         try:
@@ -80,12 +88,29 @@ class SbxMCP(FastMCP):
         return self._store.for_session(key)
 
     async def call_tool(self, name, arguments):
-        sd = self._session_defaults()
+        try:
+            caller = authlib.resolve_caller(self._req_ctx(), self._server_cfg) if self._server_cfg else authlib.LOCAL_CALLER
+        except SbxError as e:
+            raise ToolError(str(e)) from None
+
+        if caller.authenticated:
+            sd = (
+                self._store.for_handle(caller.identity, caller.connection, caller.handle)
+                if caller.handle
+                else self._store.ephemeral()
+            )
+        else:
+            sd = self._session_defaults()
+
         args = dict(arguments or {})
         tool = self._tool_manager.get_tool(name)
         if tool is not None:
             sd.fill(name, tool.parameters.get("properties", {}), args)
-        with dfl.activate(sd):                        # lets the tools see this session's output options
+        # When authenticated with a handle, default `run_command` shell session to `caller.handle`
+        # unless caller explicitly supplied `session` or saved a custom `session` in `set_defaults`.
+        if caller.authenticated and caller.handle and name == "run_command" and "session" not in args:
+            args["session"] = caller.handle
+        with authlib.activate(caller), dfl.activate(sd):
             return await super().call_tool(name, args)
 
 
@@ -94,7 +119,7 @@ def build_server(cfg: Config) -> tuple[FastMCP, Hub]:
     mgr = Manager(cfg, audit)
     hub = Hub(cfg, mgr, audit)
     mcp = SbxMCP(cfg.server.name, instructions=instructions(cfg), host=cfg.server.host, port=cfg.server.port,
-                 store=hub.defaults)
+                 store=hub.defaults, server_cfg=cfg.server)
     register_defaults_tools(mcp, hub)
     if cfg.tools.sandbox:
         register_sandbox_tools(mcp, hub)
@@ -147,6 +172,45 @@ def _is_loopback(host: str) -> bool:
         return False
 
 
+def manifest_payload(cfg: Config) -> dict[str, Any]:
+    """Optional /.well-known/mcp-manifest.json metadata describing this server's permission vocabulary."""
+    return {
+        "name": cfg.server.name,
+        "version": __version__,
+        "identity_assertion": {
+            "header": "X-Router-Identity",
+            "audience": cfg.server.router_audience or cfg.server.name,
+            "required": bool(cfg.server.require_assertion),
+            "configured": bool(authlib.load_public_key(cfg.server)),
+        },
+        "handles": {"supported": True, "header_claim": "handle"},
+        "profiles": sorted(cfg.profiles),
+        "mounts": {n: {"guest": m["guest"], "mode": m["mode"]} for n, m in sorted(cfg.mounts.items())},
+        "limits": {
+            "max_sandboxes": cfg.limits.max_sandboxes,
+            "allow_outbound": cfg.limits.allow_outbound,
+            "allow_ports": cfg.limits.allow_ports,
+            "allow_mount_requests": cfg.limits.allow_mount_requests,
+        },
+        "identities": sorted(cfg.identities),
+    }
+
+
+def make_http_app(mcp: FastMCP, cfg: Config, *, token: str | None = None):
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    app = mcp.streamable_http_app()
+
+    async def manifest_view(request):
+        return JSONResponse(manifest_payload(cfg))
+
+    app.router.routes.append(Route("/.well-known/mcp-manifest.json", manifest_view, methods=["GET"]))
+    if token:
+        app = BearerAuth(app, token)
+    return app
+
+
 def serve_http(mcp: FastMCP, cfg: Config) -> None:
     import uvicorn
     s = cfg.server
@@ -160,9 +224,7 @@ def serve_http(mcp: FastMCP, cfg: Config) -> None:
         if len(token) < 16:
             raise ConfigError(f"set ${s.auth_token_env} to a secret of at least 16 characters "
                               "(e.g. `openssl rand -hex 24`), or use --no-auth on loopback")
-    app = mcp.streamable_http_app()
-    if token:
-        app = BearerAuth(app, token)
+    app = make_http_app(mcp, cfg, token=token)
     log.info("serving on http://%s:%d/mcp", s.host, s.port)
     uvicorn.run(app, host=s.host, port=s.port, log_level="warning")
 

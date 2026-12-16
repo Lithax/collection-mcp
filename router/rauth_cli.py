@@ -56,6 +56,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--exposable", action="append", help="server.tool glob the agent may forward; repeatable")
     p.add_argument("--alias", action="append", metavar="SHORT=server.tool")
     p.add_argument("--auto-expose", choices=("on", "off"))
+    p.add_argument("--alias-expose", choices=("on", "off"))
 
     tok = area.add_parser("token").add_subparsers(dest="cmd", required=True)
     tok.add_parser("list")
@@ -119,7 +120,10 @@ def _run(args: argparse.Namespace, store: rauth.AuthStore) -> int:
             if args.alias:
                 alias = dict(a.partition("=")[::2] for a in args.alias)
             auto = None if args.auto_expose is None else args.auto_expose == "on"
-            store.set_profile(args.name, expose=args.expose, exposable=args.exposable, alias=alias, auto_expose=auto)
+            alias_exp = None if args.alias_expose is None else args.alias_expose == "on"
+            store.set_profile(
+                args.name, expose=args.expose, exposable=args.exposable, alias=alias, auto_expose=auto, alias_expose=alias_exp
+            )
     elif args.cmd == "list":
         for t in store.tokens():
             state = "revoked" if t.get("revoked") else "expired" if t["expires"] <= time.time() else "active"

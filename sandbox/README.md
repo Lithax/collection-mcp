@@ -242,6 +242,37 @@ The model can override any of these for itself and fall back to them again by cl
 * **Audit log** (`[audit] log_file`): tamper-evident hash chain of every call; file contents and env values are never logged. One audit file per server process (the chain is per process).
 * HTTP transport requires a ≥16-char bearer token (or `--no-auth` on loopback). Runtime CLIs run with a scrubbed environment.
 
+## Router identity & per-identity policy
+
+When run behind `mcp-router` with `ROUTER_AUTH=required`, the router signs a short-lived Ed25519 JWT
+(`X-Router-Identity` on HTTP, `_meta["router_identity"]` on stdio) carrying `sub` (identity), `con`
+(connection label), `profile`, and optional router `handle`. Standalone bearer-only mode treats
+requests as an implicit `local` caller.
+
+Configure verification under `[server]` and per-identity ceilings under `[identities.<id>]`:
+
+```toml
+[server]
+router_public_key_file = "~/.config/mcp-router/router-public.pem"
+router_audience        = "sandbox"
+require_assertion      = true
+
+[identities.alice]
+max_sandboxes        = 3
+mounts               = ["project_a"]
+allowed_mounts       = ["project_a", "docs"]
+profiles             = ["python", "web"]
+allow_outbound       = true
+allow_ports          = false
+allow_mount_requests = false
+host_access          = false
+visible_owners       = []
+```
+
+- **Owner isolation:** every created sandbox stores its `owner` in the registry and `sandbox_info`/`sandbox_list`. An authenticated caller sees and acts only on sandboxes owned by its identity (unless listed in `visible_owners`).
+- **Handle scoping:** when authenticated, `set_defaults` and `show_defaults` require a router `handle` (`open()`); two handles on the same MCP session keep isolated defaults, `run_command` defaults its shell `session` to the active `handle`, and `.collab/calls.log` stamps `<connection>:<handle[:6]>`.
+- **Manifest:** HTTP mode serves `GET /.well-known/mcp-manifest.json` (behind `BearerAuth` when enabled) so the router admin API can inspect this server's identities, profiles, mounts, and limits.
+
 ### Things to know
 
 * Sandbox `env` values are stored with the sandbox (and in the LXC config file) — don't put real secrets there.

@@ -337,6 +337,7 @@ class AuthStore:
         exposable: list[str] | None = None,
         alias: dict[str, str] | None = None,
         auto_expose: bool | None = None,
+        alias_expose: bool | None = None,
     ) -> dict[str, Any]:
         check_name(name, "profile")
         for patterns in (expose, exposable):
@@ -354,6 +355,8 @@ class AuthStore:
                     item[key] = value
             if auto_expose is not None:
                 item["auto_expose"] = bool(auto_expose)
+            if alias_expose is not None:
+                item["alias_expose"] = bool(alias_expose)
             return item
 
         return self.update(change)

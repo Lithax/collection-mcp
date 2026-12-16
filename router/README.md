@@ -12,6 +12,13 @@ Env vars: `ROUTER_CONFIG`, `ROUTER_HOST`, `ROUTER_PORT`, and these limits (defau
 
 | variable | meaning |
 |---|---|
+| `ROUTER_AUTH` (`off`) | `off` or `required`. When `off` on a non-loopback `ROUTER_HOST`, a startup warning is logged |
+| `ROUTER_AUTH_DIR` (`~/.config/mcp-router`) | directory holding `auth.json` and Ed25519 signing keys |
+| `ROUTER_TUNNEL_SECRET` | optional bridge secret for `X-Tunnel-Secret` when running behind an authenticating proxy |
+| `ROUTER_BRIDGE_IDENTITY` / `ROUTER_BRIDGE_CONNECTION` | principal used when only `X-Tunnel-Secret` is supplied (`owner` / `tunnel`) |
+| `ROUTER_BASE_URL` | public base URL used when enabling built-in OAuth/OIDC sign-in |
+| `ROUTER_NOTICE_PORT` / `ROUTER_NOTICE_SOCKET` | optional local-only listener (`127.0.0.1` or UNIX socket) for `POST /notice` |
+| `ROUTER_NOTICE_HOST` (`127.0.0.1`) | loopback host for `ROUTER_NOTICE_PORT` (non-loopback refused) |
 | `ROUTER_TIMEOUT` (60) | seconds to wait for one upstream call; a call that passes `timeout_seconds` waits longer (see Timeouts) |
 | `ROUTER_MAX_TIMEOUT` (900) | ceiling for the above |
 | `ROUTER_KEEPALIVE` (15) | seconds between progress pings while a call is slow, 0 = off |
@@ -21,7 +28,7 @@ Env vars: `ROUTER_CONFIG`, `ROUTER_HOST`, `ROUTER_PORT`, and these limits (defau
 | `ROUTER_MAX_SESSIONS` (16) | chat sessions kept open per server (least recently used closed first) |
 | `ROUTER_CALL_LOG` (off) | turns the call log on: `on` writes `<repo>/.collab/router-calls.log` (not `calls.log`: that name is the sandbox's per-project log), a path writes that file; `off` (also `0`, `false`, `no`, `none`) or unset leaves it off (see Call log) |
 | `ROUTER_CALL_LOG_MAX` (5000000) | bytes after which the log is moved to `<file>.1` and started again |
-| `ROUTER_SKILLS` (on) | `off` (also `0`, `false`, `no`, `none`) stops serving the router's own skill: no `skills/list`, no `read_skill` (see Skills) |
+| `ROUTER_SKILLS` (on) | `off` (also `0`, `false`, `no`, `none`) stops serving the router's own skills: no `skills/list`, no `read_skill` (see Skills) |
 
 ## Add servers from the command line
 Point the CLI at something that's already running; it works out the rest.
@@ -52,139 +59,71 @@ supported yet.
 To try it: `python demo_upstream.py http 9000` in one terminal, then
 `python router.py add 127.0.0.1:9000` in another.
 
+## Identities, ACL tokens, and handles
+
+With `ROUTER_AUTH=required`, every request must carry credentials: an `mcpr_...` ACL token, a
+JWT signed by a configured `trusted_issuers` entry (including `X-Identity-Assertion`), a token
+issued by the built-in OAuth/OIDC provider, or `X-Tunnel-Secret` when configured.
+
+Manage the store in `~/.config/mcp-router/auth.json` via `python router.py auth ...`:
+
+    python router.py auth key show                        # Ed25519 public key PEM for upstreams (e.g. sandbox)
+    python router.py auth identity set alice --grant 'sandbox.*' --grant '-sandbox.sandbox_destroy' --account github:173831442
+    python router.py auth connection set alice claude-work --profile vibecoding --grant 'sandbox.*'
+    python router.py auth profile set vibecoding --expose 'sandbox.run_command' --exposable 'sandbox.*' --alias edit=sandbox.edit_file
+    python router.py auth token create alice claude-work --ttl 30d --label laptop
+    python router.py auth token create alice events --use events --grant 'events.read' --ttl 90d
+    python router.py auth token create alice local-hook --use notice --grant 'notice.push' --ttl 90d
+    python router.py auth token revoke <jti>
+    python router.py auth setting set expose_hint_after 3
+    python router.py auth handle list
+
+- **Layer narrowing:** grants use `server.tool` globs (`-pattern` denies; deny wins, default deny). Effective access is `servers.json` (`allow_tools`/`deny_tools`) ∩ identity grants ∩ connection grants ∩ optional token grants.
+- **Upstream sessions & assertions:** upstream sessions are pooled by `(server, identity, connection, chat_scope)`. On every upstream call the router stamps a short-lived Ed25519 JWT (`X-Router-Identity` header on HTTP, `_meta["router_identity"]` on stdio) carrying `sub` (identity), `con` (connection), `profile`, and optional `handle`.
+- **Chat handles (`open()`):** the router mints `rh_...` handles bound to `(identity, connection)`, verifies ownership on calls, strips `handle` when the upstream tool schema does not accept it, and puts it into the signed identity assertion so stateless/shared connectors can keep per-chat defaults and shell sessions isolated.
+
 ## Tools
 | tool | purpose |
 |---|---|
-| `list_servers` | configured upstreams |
-| `list_tools(server)` | names + one-line descriptions |
-| `describe_tool(server, tool)` | full JSON schema |
-| `call_tool(server, tool, arguments)` | run it (text and images come back) |
-| `restart_server(server)` | drop every cached connection to it / kill a stdio process |
-| `forward(server, tools, enable)` | expose upstream tools directly as router tools (see below) |
-| `read_skill(name?)` | read a skill the router serves (see Skills); without a name it lists them. Absent with `ROUTER_SKILLS=off` |
+| `open()` | mint a chat handle bound to your identity and connection |
+| `list_servers` | visible upstreams with `advertised` vs `callable_count` |
+| `describe(server, tool?)` | advertised vs callable tools on `server`, or one tool's schema and lease status |
+| `call(tool, arguments?, server?, handle?)` | stateless call: resolves exact > advertised/alias > unique callable, validates JSON schema, renews matching lease |
+| `expose(server, tools)` | lease `exposable` tools on `server` for this connection (~15 min idle TTL); returns `native` (`ttl_ms`) if listening, else `in-band` schemas |
+| `hide(server, tools?)` | release expose leases on `server` for this connection (base profile tools remain) |
+| `restart_server(server)` | drop your connection's cached upstream session(s) (or all sessions + stdio process when `auth=off`) |
+| `read_skill(name?, file?)` | read shipped skills (`router`, `sandbox`, `sandbox-collab`) or opt-in hash-pinned upstream skills (`server/skill`) |
+| `list_tools` / `describe_tool` / `call_tool` | classic discovery & invocation tools |
+| `forward(server, tools, enable)` | legacy global forwarding (only when `ROUTER_AUTH=off`; disabled when auth is on) |
 
-## Forwarding: call upstream tools directly
-By default every upstream call is `call_tool(server, tool, arguments)`, preceded by a
-`describe_tool` round trip to learn the schema. *Forwarding* registers chosen upstream tools on
-the router under their real names and schemas, so a client calls e.g. `run_command(command=...)`
-directly. Only what you forward costs context; the router itself stays at its 6 meta-tools.
+## Per-connection visibility, profiles & leases
+When `ROUTER_AUTH=required`:
+- A connection's native `tools/list` contains the router meta-tools plus `profile.expose` plus any active connection **leases** (filtered by the caller's grants). `ListToolsResult.ttl_ms` is set to the nearest lease expiry when active leases exist.
+- Static profile aliases (`alias = {"edit": "sandbox.edit_file"}`) always resolve inside `call()`, and appear in native `tools/list` only when `alias_expose = true`. Startup refuses aliases colliding with router meta-tools.
+- Connections with a live listener (WebSocket `/events` or stdio stream) receive `native` tool refreshes and `tools/list_changed`; other connections get `in-band` schemas from `expose` to invoke via `call()`.
+- `expose_hint_after` (e.g. `3`) appends a one-time hint after repeated unexposed `call()` invocations; `auto_expose` (per profile, off by default) automatically leases frequently used tools only on listening connections.
 
-**Static**, in `servers.json` (applied when the router starts, and on `forward()` with no arguments):
+## Notices, Refresh Events & Admin REST API
 
-    "sandbox": {
-      "url": "http://127.0.0.1:8767/mcp",
-      "expose": ["run_command", "read_file", "write_file", "edit_file", "sandbox_create"],
-      "prefix": "sbx_",
-      "deny_tools": ["image_*", "sandbox_info", "sandbox_extend"]
-    }
+- **Notice / Push API (local-only):** start with `ROUTER_NOTICE_PORT=10444` (loopback only) or `ROUTER_NOTICE_SOCKET=/tmp/router-notice.sock`. External/upstream local hooks with a `use="notice"` token (`notice.push` grant) can `POST /notice` (`scope`: `connection` or `handle`, `text` <= 200 chars, `ttl_s` 1..3600, optional `key`, `source`). Notices are popped once and appended to the matching scope's next tool result. Eligible servers opt in with `"notices": true` in `servers.json`. The `notices.notify()` helper is a silent no-op when unconfigured.
+- **Refresh events (`/events`):** a `use="events"` token (`events.read` grant) exchanges `POST /events/ticket` for a single-use 60 s ticket and opens `WebSocket /events?ticket=...&after=<rev>` (JSON heartbeats every 20 s; emits `tool_refresh` with `{connection}` and no tool data) or falls back to `GET /events?after=<rev>&wait=25`. Configured webhooks (`auth.json` settings `webhooks` and `revocation_push_url`) receive HMAC-SHA256 (`X-Router-Signature`) and Ed25519 (`X-Router-Signature-JWT`) signed payloads.
+- **Admin REST & key discovery:** `GET /.well-known/router-public-key` serves the Ed25519 PEM. With a `use="admin"` token: `/admin/identities`, `/admin/identities/{name}`, `/admin/identities/{id}/connections/{name}`, `/admin/profiles`, `/admin/profiles/{name}`, `/admin/tokens`, `/admin/tokens/{jti}/revoke`, `/admin/revocations`, `/admin/servers`, `/admin/servers/{name}/manifest`.
+- **Trusted-issuer JWTs & built-in OAuth/OIDC:** configure `trusted_issuers` in `auth.json` settings (`public_key` / `public_key_file` / `jwks_url`, `issuer`, `audience`, `account_prefix` / `account_claim`) to accept signed assertions from an authenticating reverse proxy/Worker. For direct connectors without an authenticating edge proxy, configure `ROUTER_BASE_URL` + `oauth.github` or `oauth.oidc` in `auth.json` settings to mount FastMCP's `GitHubProvider` / `OIDCProxy` inside `MultiAuth` with router account allowlisting.
 
-`expose` is a list of globs. `prefix` is optional (default none). If a name would clash with a
-router tool or another server's tool, it falls back to `<server>_<tool>`. `deny_tools` /
-`allow_tools` still win: a denied tool is never forwarded.
-
-**Dynamic**: `forward(server="sandbox", tools=["run_command", "read_*"])` adds them,
-`enable=false` removes them again, and `forward()` with no arguments re-syncs from
-`servers.json` and lists what is forwarded. Dynamic choices live in memory only (lost on router
-restart); tools set by `expose` can't be switched off with `forward`, edit `servers.json`.
-
-**Client support:** the router sends `tools/list_changed` after `forward()` changes anything, but
-whether a client picks that up mid-conversation is up to the client. If the new tools don't show up,
-reconnect the connector, or use static `expose`, which works with any client. Forwarded tools use
-the upstream's description and input schema; upstream output schemas are not forwarded. Results come
-back as content blocks, like `call_tool`: text (capped at `ROUTER_MAX_CHARS`) and images/audio
-untouched. Tested with fastmcp 4.1.6 and 4.2.8.
-
-Tests: `python -m pytest tests -q` (in-memory, uses `demo_upstream.py`), and
-`python tests/smoke_http.py` (starts the real router over HTTP). The `CancelledError`
-traceback the router prints on SIGTERM is not from forwarding; the original code does it too.
+Tests: `python -m pytest tests -q`, and `python tests/smoke_http.py` (starts a throwaway router over HTTP).
 
 ## Skills: the router serves its own guide
-`skills/router/SKILL.md` is a short guide to using the router (tools, limits, sessions, what to do when something breaks). It says only what is true today, so it is edited together with the router code.
+`skills/` holds lean shipped skills (`router`, `sandbox`, `sandbox-collab`) that stay in sync with the code:
 
-- **Over MCP.** Clients that speak the MCP skills extension (SEP-2640: `skills/list`, `skills/get`) find it by themselves; it is also an ordinary resource, `skill://router/SKILL.md`. This needs fastmcp >= 4.2.8 (`SkillsDirectoryProvider`). With an older fastmcp the router logs that it is not serving skills over MCP and carries on.
-- **`read_skill(name?)`.** The same text for every other client; without a name it lists the skills. One line in the router's `instructions` points to it.
-- **Layout.** One folder per skill below `skills/`: `skills/<name>/SKILL.md`, the folder name being the skill's name. The files are re-read on every request, so an edit shows without a restart. Don't change them casually: some clients ask the user to approve a skill again when its files change.
-- `ROUTER_SKILLS=off` serves nothing over MCP and removes `read_skill`.
+- **Over MCP.** Clients speaking SEP-2640 (`skills/list`, `skills/get`) discover them automatically via `SkillsDirectoryProvider`; they are also resources (`skill://<name>/SKILL.md`).
+- **`read_skill(name?, file?)`.** Works for every client. Upstream servers may expose skills only when explicitly hash-pinned in `servers.json`: `"skills": {"enable": true, "pins": {"skill-name": "sha256:..."}}`. Unpinned or mismatched upstream skills are refused.
+- `ROUTER_SKILLS=off` disables both MCP skills and `read_skill`.
 
-Tests: `tests/test_skills.py` (in-memory; the checks that need fastmcp >= 4.2.8 are skipped on older versions) and `tests/smoke_http.py`, which also reads the skill over HTTP.
+## Sessions, media, approvals, timeouts & call log
+- Upstream HTTP sessions (`"sessions": "auto"` | `"per_client"` | `"shared"`) isolate callers by `(server, identity, connection, chat_scope)`.
+- Text results cap at `ROUTER_MAX_CHARS`; images/audio pass through up to `ROUTER_MAX_IMAGE_CHARS`.
+- Upstream MCP elicitations pass through to elicitation-capable clients.
+- `timeout_seconds` extends the wait up to `ROUTER_MAX_TIMEOUT` (900 s), sending `ROUTER_KEEPALIVE` progress pings while waiting.
+- `ROUTER_CALL_LOG=on` writes redacted one-line audit summaries (never results or secret values) to `.collab/router-calls.log`.
+- `allow_tools` / `deny_tools` globs in `servers.json` remain the global ceiling across all identities; upstream outputs and notices are untrusted data.
 
-## Sessions: one upstream session per chat
-Some servers keep state per MCP session (the sandbox's `set_defaults` does). If every chat shared
-one upstream session, one chat's defaults would leak into the next. So for a server reached by URL
-the router opens a separate upstream session for each downstream client (chat), and closes it after
-`ROUTER_SESSION_IDLE` seconds of silence, or when more than `ROUTER_MAX_SESSIONS` are open (least
-recently used first). In `servers.json`:
-
-    "sandbox": { "url": "http://127.0.0.1:8767/mcp", "sessions": "auto" }   // auto | per_client | shared
-
-`auto` (the default) and `per_client` isolate chats; `shared` restores the old behavior, one session
-for everybody. stdio servers are always shared, since another connection would mean another
-process. `list_servers` shows each server's mode.
-
-This needs a client the router can recognize from one request to the next: a stateful connection
-(initialize handshake). Over the newer stateless protocol (MCP 2026-07-28) an anonymous HTTP request
-carries no identity, so those calls fall back to one shared session and nothing can be isolated.
-A server entry can also set `"mode": "legacy"` to make the router itself use the classic handshake
-toward that server, which is what servers with per-session state want.
-
-**When defaults never stick.** Some connectors give the router a different client identity on every call (seen
-with a hosted connector behind a tunnel). Then `auto` / `per_client` quietly turns into one new upstream session per
-call: the sandbox's `set_defaults` is forgotten on the very next call, and every line of the sandbox's hand-off log
-gets its own chat tag. `"mode": "legacy"` does not help here (the handshake toward the server isn't the problem);
-set `"sessions": "shared"` on that entry instead. It is re-read live, `list_servers` shows it, and the price is that
-all chats then share one session and one set of defaults.
-
-## Images and audio
-Results from an upstream tool pass through as MCP content blocks: text (capped, see above), images
-and audio untouched, so tools like the sandbox's `view_image` work. A block bigger than
-`ROUTER_MAX_IMAGE_CHARS` is replaced by a short text note. Resources and resource links are shown as text.
-
-## Questions from upstream (approvals)
-An upstream server can ask its client a question in the middle of a call (MCP elicitation; the
-sandbox does this to ask "allow network access?" or "run this risky command?"). The router passes
-such a question to the client that made the call, and the answer back, if that client declared
-elicitation support and can be asked back. Otherwise the upstream sees "elicitation unsupported"
-and refuses, as before. The call waits while the question is open, so answer within its timeout.
-
-## Timeouts
-The router waits `ROUTER_TIMEOUT` seconds (60) for an upstream call. A call that passes
-`timeout_seconds` (like the sandbox's `run_command`) is waited for that long plus ten seconds, up to
-`ROUTER_MAX_TIMEOUT` (900). While a call is slow the router sends the client a progress notification
-every `ROUTER_KEEPALIVE` seconds (15), if the client asked for progress; that keeps proxies and clients
-with idle timeouts from giving up. Your client or tunnel may still have a limit of its own.
-
-## Call log
-Optional, off by default. With `ROUTER_CALL_LOG` set, every tool call the router handles, its own tools and
-forwarded ones alike, is appended to one file as one line, so a person can `tail` or `grep` what went
-through the gateway. `ROUTER_CALL_LOG=on` writes `.collab/router-calls.log` in this repo (gitignored); a path
-writes that file.
-
-It is a gateway-wide stream, not a project log: the router is deliberately opaque and can't tell which
-sandbox or project a call touches, so every chat and every server lands in the same file. For a hand-off
-log per project, use the sandbox server's own `[collab] log` (see `sandbox/README.md`).
-
-    2026-11-12T07:31:07Z | 3fa9c1 | sandbox.run_command | command="pytest -q" sandbox=work | ok | 1204ms
-
-- Fields: UTC time, chat, `server.tool`, arguments, outcome, duration. The chat is 6 hex characters made
-  from the downstream client's session id, so interleaved chats can be told apart (`-` when the client
-  can't be told from another). The log is shared by every chat and server.
-- Outcome: `ok`, `exit N` (the sandbox's non-zero `exit code: N`), `ERR <message>` (upstream errors that
-  `call_tool` hands back as an ordinary result count too) or `cancelled`.
-- Results are never logged. Arguments are cut to about 100 characters per value, file bodies and stdin
-  become a size (`content=<1656 chars>`), `env` and `headers` a count, and values under keys like `token`,
-  `password` or `api_key`, `KEY=value` secrets in command text, bearer tokens, common token formats and
-  `user:password@` in URLs are masked. That is best effort: don't rely on it to hide a secret.
-- Past `ROUTER_CALL_LOG_MAX` bytes the file moves to `<file>.1` (one older file is kept). It is created
-  private (0600) and opened for every write, so deleting or truncating it while the router runs is fine.
-  If it can't be written the router says so once on stderr and carries on; a call never fails because of it.
-- The tests switch it off (`tests/conftest.py`) so a test run doesn't write to the real log.
-
-## Notes
-- Entries can set `"transport": "sse"` for legacy SSE servers (the CLI does this for you).
-- `list_tools` follows pagination, so servers with many tools aren't truncated.
-- `servers.json` is re-read on every call: add, edit or disable servers live. Changed entries reconnect automatically.
-- `allow_tools` / `deny_tools` (globs) restrict what each upstream exposes. Deny wins.
-- `${VAR}` in `env`, `headers`, `args`, `url` expands from the router's environment.
-- **Auth:** this router has none. Bind to 127.0.0.1 and put your tunnel's access control in front of it.
-  Anyone who can reach it can use every upstream server you configure.
-- Upstream output is untrusted data; the router's instructions tell the model to treat it that way.
