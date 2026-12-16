@@ -527,8 +527,9 @@ def make_admin_routes(
     }
 
     def _require_admin(request: Request, action: str = "write") -> rauth.Principal | JSONResponse:
-        if auth_mode_fn() == "off":
-            return rauth.ANONYMOUS
+        # Always a use="admin" token, ROUTER_AUTH=off included: these routes edit the auth store, and a token minted
+        # anonymously while auth is off would still be valid after the switch to `required`.
+        # Bootstrap offline: python router.py auth token issue <identity> <connection> --use admin
         tok = _bearer(request)
         if not tok:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
