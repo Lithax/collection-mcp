@@ -192,3 +192,29 @@ def test_unreachable_server_keeps_previous_tools(cfg):
         assert changed == [] and "add" in router._forwarded
 
     run(go())
+
+
+def test_sync_leaves_lazy_servers_stopped(cfg):
+    """A server without autostart (unset or false) starts on first use, not because the expose sync lists its tools."""
+    cfg(
+        eager=demo_cfg(autostart=True),
+        lazy=demo_cfg(),
+        lazy_off=demo_cfg(autostart=False),
+        shown=demo_cfg(expose=["add"]),
+    )
+
+    async def go():
+        await router._sync_forwarded()
+        assert router.pool.connected("shown")  # forwards something, so it has to be listed
+        assert router.pool.connected("eager")  # autostart: true starts with the router
+        assert not router.pool.connected("lazy")
+        assert not router.pool.connected("lazy_off")
+        async with Client(router.mcp) as c:  # real use still starts it
+            await c.call_tool("list_tools", {"server": "lazy_off"})
+        assert router.pool.connected("lazy_off")
+
+    try:
+        run(go())
+    finally:
+        for name in ("eager", "lazy", "lazy_off", "shown"):
+            router._catalog.pop(name, None)

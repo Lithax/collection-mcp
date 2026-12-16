@@ -919,6 +919,11 @@ async def _sync_forwarded() -> list[str]:
         for server in sorted(cfgs):
             cfg = cfgs[server]
             globs = set(cfg.get("expose") or []) | _dynamic.get(server, set())
+            # A server that isn't autostart (the default, or autostart:false) starts on first use,
+            # never because of this sync: refresh only what forwards something, starts with the
+            # router, or is already running.
+            if not globs and not cfg.get("autostart") and not pool.connected(server):
+                continue
             try:
                 tools = await _tools_for_server(server, refresh=True)
             except Exception as e:  # noqa: BLE001
