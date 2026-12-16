@@ -1,1 +1,2 @@
 fastmcp>=4.2.8
+pyjwt[crypto]>=2.8  # identities and ACL tokens (rauth.py)
