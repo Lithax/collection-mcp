@@ -52,6 +52,11 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _HANDLE = re.compile(r"rh_([0-9a-f]{10})-([0-9a-f]{12})")
 
 
+def looks_like_handle(value: object) -> bool:
+    """True when `value` has the shape of a chat handle. It does not prove the handle is valid or owned: see owns()."""
+    return isinstance(value, str) and _HANDLE.fullmatch(value) is not None
+
+
 class AuthError(ValueError):
     """A request to the auth store that can't be done (bad name, unknown identity, ...)."""
 

@@ -790,7 +790,9 @@ class ForwardedTool(Tool):
         ctx_info = _CALL_CTX.get()
         handle = ctx_info[1] if ctx_info else None
         if handle is None and isinstance(arguments, dict) and arguments.get("handle"):
-            handle = _validate_handle(who, arguments.get("handle"))
+            own = (getattr(self, "_fwd_upstream_schema", None) or {}).get("properties") or {}
+            if "handle" not in own or rauth.looks_like_handle(arguments.get("handle")):
+                handle = _validate_handle(who, arguments.get("handle"))  # else the tool's own argument
         token = _CALL_CTX.set((who, handle))
         try:
             async def go(client: Client, cfg: dict[str, Any]):
@@ -1051,7 +1053,10 @@ class RouterMiddleware(Middleware):
                 handle_val = raw_args.get("handle")
                 lp_tool = _find_static_or_advertised_tool(who, message.name)
                 upstream_props = (_schema_of(lp_tool).get("properties") or {}) if lp_tool else {}
-                if "handle" not in upstream_props and isinstance(message.arguments, dict):
+                if "handle" in upstream_props:
+                    if not rauth.looks_like_handle(handle_val):
+                        handle_val = None  # the tool's own argument (a social-media handle, say), not a chat handle
+                elif isinstance(message.arguments, dict):
                     message.arguments.pop("handle", None)
         handle = _validate_handle(who, handle_val) if handle_val else None
 
@@ -1455,7 +1460,10 @@ async def call(
     """Stateless tool call. Resolves exact `server.tool`/server=, then advertised/aliases, then unique callable
     tools; validates arguments against the schema; renews any matching lease; and forwards chat `handle`."""
     who = _current_principal()
-    eff_handle = _validate_handle(who, handle or (arguments.get("handle") if isinstance(arguments, dict) else None))
+    nested = arguments.get("handle") if isinstance(arguments, dict) else None
+    if not rauth.looks_like_handle(nested):
+        nested = None  # anything else is the tool's own `handle` argument
+    eff_handle = _validate_handle(who, handle or nested)
     cfgs = {n: c for n, c in load_config().items() if not c.get("disabled")}
     if server is not None:
         Pool._config_for(server)
@@ -1662,7 +1670,7 @@ async def call_tool(server: str, tool: str, arguments: dict[str, Any] | None = N
         raise ToolError(f"server '{server}' is not visible to this caller")
     ctx_info = _CALL_CTX.get()
     handle = ctx_info[1] if ctx_info else None
-    if handle is None and isinstance(arguments, dict) and arguments.get("handle"):
+    if handle is None and rauth.looks_like_handle(arguments.get("handle") if isinstance(arguments, dict) else None):
         handle = _validate_handle(who, arguments.get("handle"))
     token = _CALL_CTX.set((who, handle))
     try:
