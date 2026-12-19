@@ -29,3 +29,5 @@ AGENTS.md
 skills/*.zip
 
 .gitignore
+# Node dependencies of routerctl/web (its built bundle, routerctl/routerctl/views/web/static, is committed)
+**/node_modules

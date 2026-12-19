@@ -1,0 +1,87 @@
+@import "tailwindcss";
+
+/* One type scale for the whole page: 12px for labels and hints, 14px for everything else, 16px and 20px for headings.
+   One control height (36px) and one corner radius for controls and one for panels. Light and dark follow the system. */
+
+@layer base {
+  html {
+    color-scheme: light dark;
+  }
+  body {
+    @apply bg-slate-50 text-sm text-slate-800 antialiased dark:bg-slate-950 dark:text-slate-200;
+  }
+  code,
+  pre,
+  .mono {
+    @apply font-mono text-xs;
+  }
+  button {
+    @apply cursor-pointer disabled:cursor-not-allowed;
+  }
+}
+
+@layer components {
+  .card {
+    @apply rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900;
+  }
+  .h1 {
+    @apply text-xl font-semibold tracking-tight;
+  }
+  .h2 {
+    @apply text-base font-semibold;
+  }
+  .hint {
+    @apply text-xs text-slate-500 dark:text-slate-400;
+  }
+  .label {
+    @apply mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400;
+  }
+  .input {
+    @apply h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+  }
+  .btn {
+    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800;
+  }
+  .btn-primary {
+    @apply border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500 dark:border-indigo-500 dark:bg-indigo-600 dark:text-white dark:hover:bg-indigo-500;
+  }
+  .btn-danger {
+    @apply border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950;
+  }
+  .badge {
+    @apply inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium;
+  }
+  .badge-neutral {
+    @apply bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300;
+  }
+  .badge-ok {
+    @apply bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300;
+  }
+  .badge-warn {
+    @apply bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300;
+  }
+  .badge-bad {
+    @apply bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300;
+  }
+  .list {
+    @apply divide-y divide-slate-200 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800;
+  }
+  .list-row {
+    @apply flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between;
+  }
+  .table-wrap {
+    @apply overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800;
+  }
+  .tbl {
+    @apply w-full text-left text-sm;
+  }
+  .tbl th {
+    @apply whitespace-nowrap border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400;
+  }
+  .tbl td {
+    @apply border-b border-slate-100 px-3 py-2 align-top dark:border-slate-800/60;
+  }
+  .tbl tr:last-child td {
+    @apply border-b-0;
+  }
+}

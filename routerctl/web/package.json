@@ -1,0 +1,21 @@
+{
+  "name": "routerctl-web",
+  "private": true,
+  "version": "0.1.0",
+  "description": "The page `routerctl web` serves: Svelte 5, Tailwind v4, lucide. Built into ../routerctl/views/web/static.",
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "watch": "vite build --watch"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "svelte": "^5.62.0",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.4"
+  },
+  "dependencies": {
+    "@lucide/svelte": "^1.94.0"
+  }
+}
