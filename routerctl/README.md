@@ -147,3 +147,13 @@ python3 -B -m unittest discover -s tests -t .
 
 No dependencies and no real router: the tests start a fake one on 127.0.0.1 (`tests/fakes.py`) that speaks the router's
 wire formats, including approvals and the admin API.
+
+To check that the fake still matches the real thing, `tests/smoke_router.py` starts a throwaway copy of the router
+(`../router/router.py`, with its own auth store and `ROUTER_AUTH=required`, on 127.0.0.1:18777), issues tokens with the
+router's own command line and drives routerctl through the router and admin commands. It needs an interpreter that has
+the router's requirements, and it never touches a running router. The sandbox commands are not covered, because a
+throwaway router has no sandbox server behind it.
+
+```
+/workspace/venv/bin/python tests/smoke_router.py
+```

@@ -1,0 +1,210 @@
+"""Opt-in end-to-end check of routerctl against the REAL router code, in a throwaway instance (never the live router).
+
+It starts router/router.py on a loopback port with its own servers.json (the demo upstream), its own auth store
+(ROUTER_AUTH_DIR in a temp folder) and ROUTER_AUTH=required, makes an identity and two tokens with the router's own
+command line, then drives `python -m routerctl --json ...` as a subprocess and checks what comes back. The unit tests
+run against a fake router; this is what tells you the fake still matches the real one.
+
+Not covered: the sandbox commands (a throwaway router has no sandbox server behind it).
+
+Run it from routerctl/ with an interpreter that has the router's requirements (fastmcp):
+
+    /workspace/venv/bin/python tests/smoke_router.py
+
+ROUTER_DIR points at another router checkout (default: ../router). SMOKE_PORT changes the port (default 18777).
+Tokens are never printed.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent  # routerctl/
+ROUTER_DIR = Path(os.environ.get("ROUTER_DIR") or ROOT.parent / "router")
+PORT = int(os.environ.get("SMOKE_PORT", "18777"))
+BASE = f"http://127.0.0.1:{PORT}"
+TOKEN_RE = re.compile(r"mcpr_[A-Za-z0-9_.\-]+")
+
+failures: list[str] = []
+tmp = Path()
+
+
+def clean_env() -> dict[str, str]:
+    """The parent's environment minus anything that could point at a real router or a real routerctl config."""
+    return {k: v for k, v in os.environ.items() if not k.startswith(("ROUTER_", "ROUTERCTL_"))} | {
+        "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def router_env() -> dict[str, str]:
+    return clean_env() | {
+        "ROUTER_CONFIG": str(tmp / "servers.json"), "ROUTER_HOST": "127.0.0.1", "ROUTER_PORT": str(PORT),
+        "ROUTER_AUTH": "required", "ROUTER_AUTH_DIR": str(tmp / "auth")}
+
+
+def router_auth(*args: str) -> str:
+    p = subprocess.run([sys.executable, "-B", "router.py", "auth", *args], cwd=ROUTER_DIR, env=router_env(),
+                       capture_output=True, text=True, timeout=60)
+    if p.returncode:
+        raise SystemExit(f"router.py auth {' '.join(args[:3])} failed ({p.returncode}): "
+                         f"{TOKEN_RE.sub('mcpr_***', (p.stderr or p.stdout).strip())[:400]}")
+    return p.stdout
+
+
+def issue(use: str, label: str, connection: str = "cli") -> str:
+    found = TOKEN_RE.findall(router_auth("token", "issue", "smoke", connection, "--use", use, "--ttl", "1h", "--label", label))
+    if len(found) != 1:
+        raise SystemExit(f"expected one token from `auth token issue --use {use}`, saw {len(found)}")
+    return found[0]
+
+
+def ctl(*args: str, token: str | None = None, url: str | None = None) -> tuple[int, dict]:
+    """Run routerctl with --json; returns (process exit code, the one JSON document it printed)."""
+    env = clean_env() | {"ROUTERCTL_URL": url or f"{BASE}/mcp", "ROUTERCTL_CONFIG": str(tmp / "ctl.json")}
+    if token:
+        env["ROUTERCTL_TOKEN"] = token
+    p = subprocess.run([sys.executable, "-B", "-m", "routerctl", "--json", *args], cwd=ROOT, env=env,
+                       capture_output=True, text=True, timeout=90)
+    try:
+        doc = json.loads(p.stdout)
+    except ValueError:
+        doc = {"ok": False, "kind": "unparseable", "message": f"stdout was not one JSON document: {p.stdout[:200]!r}"}
+    if p.stderr.strip():
+        failures.append(f"`--json` wrote to standard error ({' '.join(args[:3])}): {p.stderr.strip()[:200]!r}")
+    return p.returncode, doc
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(("  ok    " if ok else "  FAIL  ") + name + (f"   [{detail}]" if detail and not ok else ""))
+    if not ok:
+        failures.append(name + (f": {detail}" if detail else ""))
+
+
+def expect(name: str, got: tuple[int, dict], code: int = 0, kind: str | None = None) -> dict:
+    rc, doc = got
+    good = rc == code and doc.get("exit_code") == code and (doc.get("ok") is (code == 0)) and (kind is None or doc.get("kind") == kind)
+    seen = f"exit {rc}, kind {doc.get('kind')}, {str(doc.get('message') or '')[:160]}"
+    check(name, good, f"wanted exit {code}{' kind ' + kind if kind else ''}; got {seen}")
+    return doc
+
+
+def names(items) -> list[str]:
+    return [i.get("name") for i in (items or []) if isinstance(i, dict)]
+
+
+def start_router() -> subprocess.Popen:
+    (tmp / "servers.json").write_text(json.dumps({"mcpServers": {"demo": {
+        "command": sys.executable, "args": [str(ROUTER_DIR / "demo_upstream.py")], "autostart": True,
+        "expose": ["add", "shout"], "deny_tools": ["delete_*"]}}}))
+    log = open(tmp / "router.log", "w")
+    proc = subprocess.Popen([sys.executable, "-B", "router.py"], cwd=ROUTER_DIR, env=router_env(), stdout=log, stderr=log)
+    for _ in range(80):
+        if proc.poll() is not None:
+            break
+        try:
+            urllib.request.urlopen(f"{BASE}/admin/public-key", timeout=2).read()
+            return proc
+        except Exception:  # not up yet (a 401/403 would also be an answer, but this route needs no token)
+            time.sleep(0.5)
+    proc.terminate()
+    raise SystemExit("the throwaway router did not come up:\n" + (tmp / "router.log").read_text()[-1500:])
+
+
+def main() -> None:
+    global tmp
+    with tempfile.TemporaryDirectory(prefix="routerctl-smoke-") as d:
+        tmp = Path(d)
+        (tmp / "auth").mkdir()
+        router_auth("identity", "add", "smoke", "--grant", "*")
+        router_auth("connection", "set", "smoke", "cli")
+        mcp, admin = issue("mcp", "smoke-mcp"), issue("admin", "smoke-admin")
+        proc = start_router()
+        try:
+            run(mcp, admin)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if failures:
+                print("--- router log (tail) ---\n" + TOKEN_RE.sub("mcpr_***", (tmp / "router.log").read_text()[-1200:]))
+    print(f"\n{len(failures)} problem(s)" if failures else "\nSMOKE OK")
+    if failures:
+        print("\n".join(" - " + f for f in failures))
+        raise SystemExit(1)
+
+
+def run(mcp: str, admin: str) -> None:
+    print("connection and the router's own tools (token: use=mcp)")
+    st = expect("status", ctl("status", token=mcp), kind="status")["data"]
+    check("status lists the demo server", "demo" in names(st.get("servers")), str(st.get("servers"))[:200])
+    check("status knows this token may not administer", st.get("admin") is False, f"admin={st.get('admin')}")
+    check("servers", "demo" in names(expect("servers", ctl("servers", token=mcp), kind="servers")["data"]))
+    tools = expect("tools demo", ctl("tools", "demo", token=mcp), kind="tools")["data"]
+    check("tools demo has add and shout, not delete_*", {"add", "shout"} <= set(names(tools))
+          and not any(n.startswith("delete_") for n in names(tools)), str(names(tools)))
+    expect("tool demo add (schema)", ctl("tool", "demo", "add", token=mcp), kind="tool")
+    out = expect("call add", ctl("call", "add", "a:=20", "b:=42", token=mcp))
+    check("call add -> 62", "62" in json.dumps(out.get("data")), str(out.get("data"))[:200])
+    expect("call of an unknown tool is an error (exit 1)", ctl("call", "no_such_tool", token=mcp), code=1)
+    expect("restart demo", ctl("restart", "demo", token=mcp))
+    check("call add still works after the restart", "3" in json.dumps(
+        ctl("call", "add", "a:=1", "b:=2", token=mcp)[1].get("data")))
+    handle = expect("handle open", ctl("handle", "open", token=mcp), kind="handle")["data"]
+    check("handle looks like rh_...", isinstance(handle, str) and handle.startswith("rh_"), str(handle)[:30])
+    listing = expect("skills (list)", ctl("skills", token=mcp), kind="skills")["data"]
+    check("the router skill is listed", "router" in str(listing))
+    guide = expect("skills router", ctl("skills", "router", token=mcp), kind="skills")["data"]
+    on_disk = (ROUTER_DIR / "skills" / "router" / "SKILL.md").read_text(encoding="utf-8")
+    check("skills router is the file", str(guide).strip() == on_disk.strip(), f"{len(str(guide))} vs {len(on_disk)} chars")
+
+    print("refusals")
+    expect("no token -> exit 3", ctl("status"), code=3)
+    expect("a wrong token -> exit 3", ctl("status", token="mcpr_wrong"), code=3)
+    expect("the router is not there -> exit 4", ctl("status", token=mcp, url="http://127.0.0.1:1/mcp"), code=4)
+    expect("an mcp token on /admin -> exit 3", ctl("admin", "identities", token=mcp), code=3)
+
+    print("administration (token: use=admin)")
+    ids = expect("admin identities", ctl("admin", "identities", token=admin), kind="identities")["data"]
+    check("identity 'smoke' with connection 'cli'", "smoke" in names(ids) and "cli" in json.dumps(ids), str(ids)[:300])
+    expect("admin identity set smoke2", ctl("admin", "identity", "set", "smoke2", "--grant", "demo.add", token=admin))
+    check("smoke2 holds the grant", "demo.add" in json.dumps(ctl("admin", "identities", token=admin)[1].get("data")))
+    expect("admin connection set smoke2 phone", ctl("admin", "connection", "set", "smoke2", "phone", token=admin))
+    expect("admin identity rm smoke2", ctl("admin", "identity", "rm", "smoke2", token=admin))
+    check("smoke2 is gone", "smoke2" not in names(ctl("admin", "identities", token=admin)[1].get("data")))
+    expect("admin profile set", ctl("admin", "profile", "set", "smokeprof", "--expose", "demo.add", token=admin))
+    check("admin profiles lists it", "smokeprof" in names(expect("admin profiles", ctl("admin", "profiles", token=admin),
+                                                                kind="profiles")["data"]))
+    check("admin servers lists demo", "demo" in names(expect("admin servers", ctl("admin", "servers", token=admin),
+                                                             kind="configured")["data"]))
+    expect("admin manifest demo (none is fine)", ctl("admin", "manifest", "demo", token=admin))
+    key = expect("admin public-key", ctl("admin", "public-key"), kind="key")["data"]
+    check("public key is a PEM", "PUBLIC KEY" in str(key), str(key)[:40])
+
+    print("a token's life (issue, use, revoke)")
+    expect("admin connection set smoke extra", ctl("admin", "connection", "set", "smoke", "extra", token=admin))
+    doc = expect("admin token issue", ctl("admin", "token", "issue", "smoke", "extra", "--ttl", "10m", "--label", "throwaway",
+                                          token=admin), kind="token")
+    data = doc.get("data") or {}
+    new, rec = data.get("token", ""), data.get("record") or {}
+    check("the issued token has the router's prefix", new.startswith("mcpr_"), "no mcpr_ token in data")
+    check("its record says extra / mcp / throwaway", (rec.get("connection"), rec.get("use"), rec.get("label")) ==
+          ("extra", "mcp", "throwaway"), str({k: rec.get(k) for k in ("connection", "use", "label")}))
+    expect("the new token works", ctl("status", token=new), kind="status")
+    listed = expect("admin tokens", ctl("admin", "tokens", token=admin), kind="tokens")["data"]
+    check("admin tokens lists it by id", rec.get("id") in [t.get("id") for t in listed], str(rec.get("id")))
+    expect("admin token revoke", ctl("admin", "token", "revoke", str(rec.get("id")), token=admin))
+    expect("the revoked token is refused -> exit 3", ctl("status", token=new), code=3)
+    check("admin revocations lists the id", rec.get("id") in str(expect(
+        "admin revocations", ctl("admin", "revocations", token=admin), kind="revocations")["data"]))
+
+
+if __name__ == "__main__":
+    main()
