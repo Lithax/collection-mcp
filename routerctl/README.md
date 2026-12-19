@@ -1,0 +1,149 @@
+# routerctl
+
+A command line for the MCP router and the sandbox server behind it: check a connection, run commands and edit files in
+sandboxes, and administer identities and tokens. Standard library only, Python 3.10 or newer.
+
+```
+routerctl login                        # save the router's URL and a token you were given
+routerctl status                       # who answers, what the token reaches, whether it may administer
+routerctl sandbox ls                   # list sandboxes
+routerctl exec --sandbox work -- make test
+routerctl file read /workspace/app/main.py --max-lines 40
+```
+
+## Run it
+
+From this folder, without installing anything:
+
+```
+python3 -m routerctl --help
+```
+
+Or install the `routerctl` command with `pip install .` (preferably into a virtual environment). That needs
+`pyproject.toml`, which this repository's `**/*.toml` ignore rule keeps out of git: track it with
+`git add -f routerctl/pyproject.toml` if you want installs from a clone.
+
+## Settings
+
+Where the router is and which token to use come from, highest first: an option, an environment variable, the saved
+profile, the built-in default.
+
+| Setting | Option | Environment | Default |
+|---|---|---|---|
+| Router | `--url` | `ROUTERCTL_URL` | `http://172.17.0.1:10443/mcp` (the router as seen from a Docker sandbox on its host) |
+| Token | `--token-file PATH` | `ROUTERCTL_TOKEN`, `ROUTERCTL_TOKEN_FILE` | the profile's |
+| Profile | `--profile NAME` | `ROUTERCTL_PROFILE` | the default profile |
+| Chat handle | `--handle HANDLE` | `ROUTERCTL_HANDLE` | none |
+| Sandbox server's name | `--sandbox-server NAME` | `ROUTERCTL_SANDBOX_SERVER` | `sandbox` |
+| Network timeout | `--net-timeout SECONDS` | `ROUTERCTL_TIMEOUT` | 60 |
+| Config file | `--config PATH` | `ROUTERCTL_CONFIG` | `~/.config/routerctl/config.json` |
+
+**A token is never an option.** It would end up in shell history and in `ps`; `--token` is refused, and the refusal does
+not repeat what you typed. Use `routerctl login` (type it, pipe it in, or point at a file with `--token-file`), or
+`$ROUTERCTL_TOKEN`. The config file is created with mode 0600; with `--token-file` it stores only the path.
+
+`routerctl config` shows what is in effect and the saved profiles, tokens masked, and needs no network.
+
+A token has one use (`mcp` or `admin`), so keep one profile for each: `routerctl login --name admin --token-file ...`,
+then `routerctl --profile admin admin identities`.
+
+### Chat handles
+
+A chat handle keeps one caller's defaults and shell sessions apart from other chats on the same connection:
+
+```
+export ROUTERCTL_HANDLE=$(routerctl handle open)
+routerctl sandbox defaults --sandbox work --lean
+routerctl exec -- ls          # runs in `work`, in this handle's own shell session
+```
+
+## Commands
+
+Every command takes `--help`. `--json`, `--profile`, `--url`, `--handle` and the other options work before or after the
+command.
+
+| Area | Commands |
+|---|---|
+| Connection | `status`, `config`, `login`, `logout`, `use`, `handle open` |
+| Router | `servers`, `tools SERVER`, `tool SERVER TOOL`, `skills [NAME [FILE]]`, `restart SERVER`, `call TOOL [NAME=VALUE ...]` |
+| Sandboxes | `sandbox ls`, `show`, `create`, `start`, `stop`, `destroy`, `extend`, `backends`, `images`, `pull`, `rmi`, `defaults` |
+| Running commands | `exec`, `check`, `shell info`, `shell reset` |
+| Files | `file read`, `write`, `append`, `edit`, `ls`, `tree`, `find`, `grep`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `transfer` |
+| Administration | `admin identities`, `identity set`, `identity rm`, `connection set`, `profiles`, `profile set`, `tokens`, `token issue`, `token revoke`, `revocations`, `servers`, `manifest`, `public-key` |
+
+`call` reaches any tool the router can reach. `NAME=text` arguments are text; `NAME:=JSON` gives numbers, booleans, lists
+and objects: `routerctl call run_command command='ls -la' timeout_seconds:=30`.
+
+`exec` takes one quoted word as a shell command line (pipes and `&&` work) or several words, which are quoted so they
+arrive as typed. Put `--` before the command so its own options are left alone:
+
+```
+routerctl exec --cwd /workspace/app -- 'git status --short | head'
+routerctl exec --timeout 5m -- pytest -q
+```
+
+### Approvals
+
+Some things (network access, extra mounts, risky commands) need a person to approve them. When standard input is a
+terminal, routerctl shows the router's question and asks `Approve? [y/N]`; anything but `y` declines. There is no option
+that approves by itself. When input is piped nobody can be asked, and the router refuses what needs approval and says so.
+Control characters in the question are shown as `?`, so a command cannot redraw your screen.
+
+### Tokens and administration
+
+Administration needs a token issued with `--use admin`. A new token is printed once, alone on standard output, so it can be
+captured; the router keeps only a record:
+
+```
+routerctl --profile admin admin token issue alice claude --ttl 30d --label laptop > alice.token
+routerctl --profile admin admin tokens --active
+routerctl --profile admin admin token revoke ID
+```
+
+## Output and exit codes
+
+Text is for people: the answer goes to standard output, so `$(routerctl ...)` and pipes get data and nothing else;
+everything about the run (notes, warnings, errors) goes to standard error. `--json` prints exactly one JSON document on
+standard output, errors included, and nothing on standard error:
+
+```
+{"ok": true, "kind": "sandboxes", "exit_code": 0, "data": [...]}
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | fine |
+| 1 | the router or a tool reported an error (including a command the sandbox refused to run) |
+| 2 | bad usage or settings |
+| 3 | the token was refused, or may not do this |
+| 4 | the router could not be reached |
+
+`exec` exits with the command's own status (124 when it timed out, 137 when it was killed, 128 + N for a signal), so it
+works in shell scripts; that can overlap with the codes above, and `--json` tells them apart.
+
+Output of a command arrives when the command ends; nothing is streamed while it runs.
+
+## How it is built
+
+Three layers, and nothing imports upward:
+
+```
+routerctl/models/        talk to the router: MCP over HTTP, the router's own tools, the sandbox tools, the /admin API
+routerctl/controllers/   plain arguments in, a Result out; never print, never read the terminal
+routerctl/views/cli/     the command line: parser, commands, renderers
+```
+
+A controller returns a `Result` (`ok`, `kind`, `data`, `message`, `hint`, `exit_code`, `notes`); `kind` says what `data`
+is (the table is in `controllers/result.py`), so any view can lay it out. A web or terminal-UI view needs no change below
+it: build `Controllers(settings, store, elicit=..., debug=...)`, call a controller, render the `Result`, and answer
+`elicit` however that interface asks a person. To add a command to the command line, add a function to a `Registry` in
+`views/cli/commands/` (see any of them); the parser, `--help` and the tests of every command's help pick it up.
+
+## Tests
+
+```
+python3 -B -m unittest discover -s tests -t .
+```
+
+No dependencies and no real router: the tests start a fake one on 127.0.0.1 (`tests/fakes.py`) that speaks the router's
+wire formats, including approvals and the admin API.

@@ -1,0 +1,318 @@
+"""Controller tests: plain arguments in, a Result out, against the fake router. No terminal and no argument parser here."""
+from __future__ import annotations
+
+import json
+import os
+import unittest
+
+from routerctl.controllers import Controllers, Result
+from routerctl.controllers.result import Controller
+from routerctl.errors import AuthError, UsageError
+from routerctl.settings import ConfigStore, Settings
+from tests.support import RouterCase, closed_port
+
+
+def accept(_message, _schema):
+    return {"action": "accept", "content": {}}
+
+
+def decline(_message, _schema):
+    return {"action": "decline"}
+
+
+class ControllerCase(RouterCase):
+    def controllers(self, *, token="mcpr_user", handle=None, url=None, elicit=None) -> Controllers:
+        settings = Settings(url=url or self.url, token=token, token_source="test", handle=handle, timeout=5.0)
+        ctl = Controllers(settings, ConfigStore(self.config, env={}), elicit=elicit)
+        self.addCleanup(ctl.close)
+        return ctl
+
+    def admin(self):
+        return self.controllers(token=self.ADMIN)
+
+    def failed(self, result: Result, code: int) -> Result:
+        self.assertFalse(result.ok, result)
+        self.assertEqual((result.kind, result.exit_code), ("error", code), result)
+        return result
+
+
+class TestResultAndGuard(unittest.TestCase):
+    def test_a_ctl_error_comes_back_as_a_failed_result(self):
+        class C(Controller):
+            def boom(self):
+                raise UsageError("nope", hint="try this")
+
+        r = C().boom()
+        self.assertEqual((r.ok, r.kind, r.message, r.hint, r.exit_code), (False, "error", "nope", "try this", 2))
+
+    def test_a_bug_is_not_hidden(self):
+        class C(Controller):
+            def bug(self):
+                raise KeyError("oops")
+
+        with self.assertRaises(KeyError):
+            C().bug()
+
+    def test_helpers_with_an_underscore_are_left_alone(self):
+        class C(Controller):
+            def _helper(self):
+                raise UsageError("raw")
+
+        with self.assertRaises(UsageError):
+            C()._helper()
+
+    def test_exit_codes(self):
+        self.assertEqual(Result.failure("plain").exit_code, 1)
+        self.assertEqual(Result.failure(AuthError("x")).exit_code, 3)
+        self.assertEqual(Result.failure(AuthError("x"), exit_code=9).exit_code, 9)
+        self.assertEqual(Result.success("exec", exit_code=7).exit_code, 7)
+        self.assertEqual(Result.info("hi").kind, "message")
+
+
+class TestLifecycle(ControllerCase):
+    def test_nothing_is_opened_until_a_controller_needs_the_router(self):
+        ctl = self.controllers()
+        ctl.config.show()
+        self.assertEqual((self.fake.requests, self.fake.sessions), ([], set()))
+
+    def test_the_session_opens_on_first_use_and_closes_with_the_bundle(self):
+        ctl = self.controllers()
+        ctl.router.servers()
+        self.assertEqual(len(self.fake.sessions), 1)
+        ctl.close()
+        self.assertEqual(self.fake.sessions, set())
+
+    def test_as_a_context_manager(self):
+        with self.controllers() as ctl:
+            ctl.router.open_handle()
+            self.assertEqual(len(self.fake.sessions), 1)
+        self.assertEqual(self.fake.sessions, set())
+
+    def test_all_controllers_share_one_session(self):
+        ctl = self.controllers()
+        ctl.router.servers()
+        ctl.sandboxes.list()
+        ctl.commands.run("echo x")
+        self.assertEqual(len(self.fake.sessions), 1)  # each initialize would have added a session of its own
+
+
+class TestRouterController(ControllerCase):
+    def test_status_when_all_is_well(self):
+        r = self.controllers().router.status()
+        self.assertEqual((r.ok, r.kind, r.exit_code), (True, "status", 0))
+        self.assertEqual(r.data["server"]["name"], "fake-router")
+        self.assertEqual([s.name for s in r.data["servers"]], ["sandbox", "github"])
+        self.assertIs(r.data["admin"], False)
+        self.assertEqual(r.data["token"], "mcpr_... (9 chars)")
+
+    def test_status_keeps_what_is_known_when_the_router_is_down(self):
+        r = self.controllers(url=f"http://127.0.0.1:{closed_port()}/mcp").router.status()
+        self.assertEqual((r.ok, r.kind, r.exit_code), (False, "status", 4))
+        self.assertIsNone(r.data["server"])
+        self.assertEqual(r.data["token_source"], "test")
+        self.assertTrue(r.message)
+
+    def test_status_with_a_refused_token_is_an_auth_failure_with_a_hint(self):
+        r = self.controllers(token="mcpr_wrong").router.status()
+        self.assertEqual((r.ok, r.exit_code), (False, 3))
+        self.assertIn("routerctl login", r.hint)
+
+    def test_open_handle_is_a_handle(self):
+        r = self.controllers().router.open_handle()
+        self.assertEqual(r.kind, "handle")
+        self.assertIn(r.data, self.fake.handles)
+
+    def test_questions_without_the_needed_words_are_usage_errors(self):
+        ctl = self.controllers()
+        for result in (ctl.router.tools(""), ctl.router.tool("sandbox", ""), ctl.router.restart(""),
+                       ctl.router.skills(file="x.md"), ctl.router.call(""), ctl.router.call("x", ["not", "a", "dict"])):
+            self.failed(result, 2)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_call_returns_the_tools_own_text(self):
+        r = self.controllers().router.call("run_command", {"command": "echo hi"}, server="sandbox")
+        self.assertEqual((r.ok, r.kind), (True, "text"))
+        self.assertIn("ran: echo hi", r.data)
+
+
+class TestSandboxController(ControllerCase):
+    def test_running_only(self):
+        ctl = self.controllers()
+        self.assertEqual([b.name for b in ctl.sandboxes.list().data], ["work", "old"])
+        self.assertEqual([b.name for b in ctl.sandboxes.list(running_only=True).data], ["work"])
+
+    def test_create_turns_environment_settings_into_a_mapping(self):
+        r = self.controllers().sandboxes.create("b1", env=["A=1", "B=two words", "C="])
+        self.assertTrue(r.ok, r)
+        self.assertEqual(self.fake.inner[-1]["arguments"]["env"], {"A": "1", "B": "two words", "C": ""})
+
+    def test_a_bad_environment_setting_is_refused_before_anything_is_sent(self):
+        r = self.failed(self.controllers().sandboxes.create("b1", env=["1BAD=x"]), 2)
+        self.assertIn("NAME=value", r.hint)
+        self.assertEqual(self.fake.inner, [])
+
+    def test_destroy_is_always_explicit_and_extend_must_be_positive(self):
+        ctl = self.controllers()
+        self.failed(ctl.sandboxes.destroy(""), 2)
+        self.failed(ctl.sandboxes.extend(0), 2)
+        self.assertEqual(self.fake.inner, [])
+
+    def test_defaults_need_a_handle_and_something_to_set(self):
+        self.failed(self.controllers().sandboxes.set_defaults(), 2)
+        for result in (self.controllers().sandboxes.set_defaults(sandbox="work"), self.controllers().sandboxes.show_defaults()):
+            self.assertIn("handle open", self.failed(result, 2).hint)
+
+    def test_approval_is_asked_through_the_callback(self):
+        yes = self.controllers(elicit=accept).sandboxes.create("n1", network="outbound")
+        self.assertTrue(yes.ok, yes)
+        no = self.controllers(elicit=decline).sandboxes.create("n2", network="outbound")
+        self.assertFalse(no.ok)
+        self.assertIn("declined", no.message)
+        none = self.controllers().sandboxes.create("n3", network="outbound")
+        self.assertFalse(none.ok)
+        self.assertEqual(sorted(self.fake.sandboxes), ["n1", "old", "work"])
+
+
+class TestCommandController(ControllerCase):
+    def test_the_commands_own_exit_code_rides_on_a_successful_result(self):
+        r = self.controllers().commands.run("fail")
+        self.assertEqual((r.ok, r.kind, r.exit_code), (True, "exec", 2))
+        self.assertEqual((r.data.stdout, r.data.stderr, r.data.exit_code), ("out line", "err line", 2))
+
+    def test_success_and_a_timeout(self):
+        ctl = self.controllers()
+        self.assertEqual((ctl.commands.run("echo hi").exit_code, ctl.commands.run("sleep").exit_code), (0, 124))
+        self.assertTrue(ctl.commands.run("sleep").data.timed_out)
+
+    def test_a_refused_command_is_a_failed_result_not_a_command_exit_code(self):
+        self.assertIn("catastrophic", self.failed(self.controllers().commands.run("rm -rf /x"), 1).message)
+
+    def test_nothing_to_run_and_a_bad_timeout_are_usage_errors(self):
+        ctl = self.controllers()
+        self.failed(ctl.commands.run("   "), 2)
+        self.failed(ctl.commands.run("echo", timeout=0), 2)
+        self.failed(ctl.commands.check(""), 2)
+        self.assertEqual(self.fake.inner, [])
+
+    def test_a_background_command_needs_a_person(self):
+        self.assertTrue(self.controllers(elicit=accept).commands.run("sleep 1 &").ok)
+        self.assertFalse(self.controllers(elicit=decline).commands.run("sleep 1 &").ok)
+        self.assertFalse(self.controllers().commands.run("sleep 1 &").ok)
+
+    def test_the_arguments_that_were_not_given_are_not_sent(self):
+        self.controllers().commands.run("echo hi")
+        self.assertEqual(self.fake.inner[-1]["arguments"], {"command": "echo hi"})
+
+
+class TestFileController(ControllerCase):
+    def test_arguments_that_make_no_sense_are_refused_before_anything_is_sent(self):
+        ctl = self.controllers()
+        for result in (ctl.files.read("x", start_line=0), ctl.files.read("x", max_lines=0), ctl.files.edit("x", "", "y"),
+                       ctl.files.grep("")):
+            self.failed(result, 2)
+        self.assertEqual(self.fake.inner, [])
+
+    def test_a_round_trip(self):
+        ctl = self.controllers()
+        self.assertTrue(ctl.files.write("a.txt", "one").ok)
+        self.assertEqual(ctl.files.read("a.txt").data, "one")
+        self.assertFalse(ctl.files.write("a.txt", "two").ok)
+        self.assertTrue(ctl.files.write("a.txt", "two", overwrite=True).ok)
+        self.assertEqual(ctl.files.read("a.txt").data, "two")
+        self.assertTrue(ctl.files.delete("a.txt").ok)
+
+
+class TestAdminController(ControllerCase):
+    def test_an_issued_token_comes_with_its_record_and_the_only_time_warning(self):
+        r = self.admin().admin.issue_token("alice", "claude", ttl_seconds=3600, label="t")
+        self.assertEqual((r.ok, r.kind), (True, "token"))
+        self.assertTrue(r.data.token.startswith("mcpr_issued_"))
+        self.assertEqual((r.data.record.identity, r.data.record.connection, r.data.record.label), ("alice", "claude", "t"))
+        self.assertEqual(r.message, f"issued token {r.data.record.id}")
+        self.assertEqual(len(r.notes), 1)
+        self.assertNotIn(r.data.token, repr(r))
+
+    def test_an_admin_token_adds_a_second_warning(self):
+        self.assertEqual(len(self.admin().admin.issue_token("alice", "claude", use="admin").notes), 2)
+
+    def test_a_use_or_lifetime_the_router_would_refuse_is_caught_first(self):
+        ctl = self.admin()
+        self.assertIn("mcp", self.failed(ctl.admin.issue_token("alice", "claude", use="root"), 2).hint)
+        self.failed(ctl.admin.issue_token("alice", "claude", ttl_seconds=0), 2)
+        self.assertEqual(self.fake.token_records, {})
+
+    def test_blank_names_are_refused(self):
+        ctl = self.admin()
+        for result in (ctl.admin.set_identity(" "), ctl.admin.remove_identity(""), ctl.admin.set_connection("", "c"),
+                       ctl.admin.set_connection("alice", ""), ctl.admin.set_profile(""), ctl.admin.revoke_token(""),
+                       ctl.admin.manifest(""), ctl.admin.issue_token("", "c"), ctl.admin.issue_token("alice", "")):
+            self.failed(result, 2)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_tokens_can_be_filtered(self):
+        ctl = self.admin()
+        ctl.admin.issue_token("alice", "claude")
+        ctl.admin.issue_token("alice", "chatgpt")
+        every = ctl.admin.tokens().data
+        self.assertEqual(len(every), 2)
+        self.assertEqual(ctl.admin.tokens(identity="bob").data, [])
+        ctl.admin.revoke_token(every[0].id)
+        self.assertEqual([t.id for t in ctl.admin.tokens(active_only=True).data], [every[1].id])
+        self.assertEqual(ctl.admin.revocations().data, [every[0].id])
+
+    def test_a_server_without_a_manifest_is_a_message_with_no_data(self):
+        r = self.admin().admin.manifest("files")
+        self.assertEqual((r.ok, r.kind, r.data, r.message), (True, "manifest", None, "files has no manifest"))
+
+    def test_a_token_that_may_not_administer_is_exit_3(self):
+        r = self.controllers(token="mcpr_user").admin.identities()
+        self.assertEqual((r.ok, r.exit_code), (False, 3))
+
+
+class TestConfigController(ControllerCase):
+    def test_login_needs_exactly_one_secret(self):
+        ctl = self.controllers()
+        self.failed(ctl.config.login("p"), 2)
+        self.failed(ctl.config.login("p", token="mcpr_user", token_file="/some/file"), 2)
+        self.assertFalse(self.config.exists())
+        self.assertEqual(self.fake.requests, [])
+
+    def test_login_without_checking_never_contacts_the_router(self):
+        r = self.controllers().config.login("p", token="mcpr_user", verify=False, make_default=True)
+        self.assertTrue(r.ok, r)
+        self.assertEqual(self.fake.requests, [])
+        self.assertEqual(ConfigStore(self.config, env={}).default_profile(), "p")
+
+    def test_login_checks_with_the_new_credentials_and_not_the_current_ones(self):
+        r = self.controllers(token="mcpr_something_else").config.login("p", token="mcpr_user")
+        self.assertTrue(r.ok, r)
+        self.assertIn("accepted the token", r.message)
+
+    def test_a_refused_token_saves_nothing(self):
+        r = self.controllers().config.login("p", token="mcpr_wrong")
+        self.assertEqual((r.ok, r.exit_code), (False, 3))
+        self.assertFalse(self.config.exists())
+
+    def test_show_masks_the_tokens_it_lists(self):
+        ctl = self.controllers()
+        ctl.config.login("p", token="mcpr_user", verify=False)
+        data = ctl.config.show().data
+        self.assertEqual(data["profiles"]["p"]["token"], "mcpr_... (9 chars)")
+        self.assertNotIn("mcpr_user", json.dumps(data))
+
+    @unittest.skipUnless(os.name == "posix", "file modes")
+    def test_a_config_file_other_users_can_read_is_reported(self):
+        ctl = self.controllers()
+        ctl.config.login("p", token="mcpr_user", verify=False)
+        self.assertEqual(ctl.config.show().notes, ())
+        os.chmod(self.config, 0o644)
+        self.assertIn("chmod 600", ctl.config.show().notes[0])
+
+    def test_logout_and_use_of_an_unknown_profile(self):
+        ctl = self.controllers()
+        self.failed(ctl.config.logout("nope"), 2)
+        self.failed(ctl.config.use("nope"), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
