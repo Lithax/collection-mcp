@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from ..registry import Command
-from . import admin, connection, files, router, sandbox
+from . import admin, connection, files, router, sandbox, web
 
 # Help for the words that only group other commands, keyed by the words that reach them.
 GROUP_HELP: dict[tuple[str, ...], str] = {
@@ -23,4 +23,5 @@ ALL: list[Command] = [
     *sandbox.COMMANDS.commands,
     *files.COMMANDS.commands,
     *admin.COMMANDS.commands,
+    *web.COMMANDS.commands,
 ]
