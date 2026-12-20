@@ -8,8 +8,10 @@
   import Clock from '@lucide/svelte/icons/clock';
   import Terminal from '@lucide/svelte/icons/terminal';
   import Trash from '@lucide/svelte/icons/trash';
+  import Pencil from '@lucide/svelte/icons/pencil';
   import Result from '../components/Result.svelte';
   import CreateForm from '../components/sandboxes/CreateForm.svelte';
+  import EditDialog from '../components/sandboxes/EditDialog.svelte';
   import Images from '../components/sandboxes/Images.svelte';
   import Limits from '../components/sandboxes/Limits.svelte';
   import ChatDefaults from '../components/sandboxes/ChatDefaults.svelte';
@@ -31,6 +33,7 @@
   let destroying = $state(''); // a sandbox whose destruction waits for a second click
   let extending = $state(''); // the sandbox whose extension form is open
   let extendBy = $state(3600);
+  let editDialog = $state({ open: false, box: null }); // the sandbox whose limits are being edited
 
   const rows = $derived(boxes?.ok && Array.isArray(boxes.data) ? boxes.data : []);
   const names = $derived(rows.map((b) => b.name));
@@ -75,6 +78,10 @@
     event.preventDefault();
     extending = '';
     await act('sandboxes.extend', { name, seconds: Number(extendBy) });
+  }
+  async function edited(r) {
+    outcome = r;
+    await load();
   }
   function openInTerminal(name) {
     app.sandbox = name;
@@ -146,6 +153,7 @@
                   <Clock size={16} /> Extend
                 </button>
               {/if}
+              <button class="btn" onclick={() => (editDialog = { open: true, box: b })}><Pencil size={16} /> Edit</button>
               <button class="btn btn-danger" onclick={() => destroy(b.name)}>
                 <Trash size={16} />
                 {destroying === b.name ? 'Really destroy?' : 'Destroy'}
@@ -161,6 +169,7 @@
     <Result result={outcome ? { ...outcome, data: null } : null} />
   </section>
 
+  <EditDialog bind:open={editDialog.open} box={editDialog.box} {limits} onsaved={edited} />
   <CreateForm {limits} {images} oncreated={load} />
   <Images backends={working} onloaded={(r) => (images = r)} />
   <Limits {limits} />
