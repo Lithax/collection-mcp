@@ -550,6 +550,15 @@ async def _prune() -> None:
     await supervisor.prune(enabled)
 
 
+def _session_lost(e: BaseException) -> bool:
+    """True when the upstream no longer knows our MCP session (it restarted, or reaped an idle one): its answer is
+    HTTP 404 / JSON-RPC -32600 "Session not found", raised as MCPError, which no other handler here catches."""
+    for err in (e, e.__cause__, e.__context__):
+        if err is not None and "session not found" in str(err).lower():
+            return True
+    return False
+
+
 async def with_client(name: str, fn, *, shared: bool = False):
     ctx = None if shared else _request_ctx()
     scope = _client_scope(ctx)
@@ -571,6 +580,13 @@ async def with_client(name: str, fn, *, shared: bool = False):
             if attempt == 2:
                 raise
             log(f"'{name}' failed ({e!r}); reconnecting")
+            await pool.drop(name, entry.scope)
+        except Exception as e:  # noqa: BLE001
+            # The pooled client still says it is connected, so without this every later call reuses the dead session
+            # until the router restarts. The upstream refused the request before running it: sending it again is safe.
+            if attempt == 2 or not _session_lost(e):
+                raise
+            log(f"'{name}' lost its upstream session; reconnecting")
             await pool.drop(name, entry.scope)
         finally:
             if ctx is not None and ctx in entry.active:
