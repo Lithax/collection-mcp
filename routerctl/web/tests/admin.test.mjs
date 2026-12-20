@@ -102,3 +102,92 @@ test('only what was typed and differs is sent; default resets only what is set',
   assert.deepEqual(settingChanges(SETTINGS, { default_ttl_days: 'DEFAULT', max_ttl_days: 'default' }), { default_ttl_days: 'default' });
   assert.deepEqual(settingChanges(SETTINGS, { oauth_access_ttl_seconds: ' 6h ' }), { oauth_access_ttl_seconds: '6h' });
 });
+
+// -- grants and tools, for the pickers, and the Identities tree
+import {
+  agoText,
+  connectionKind,
+  grantOptions,
+  grantProblem,
+  identityLine,
+  isDeny,
+  serverOptions,
+  splitTokens,
+  toolOptions,
+  unreadServers,
+} from '../src/lib/admin.js';
+
+const CATALOG = [
+  { name: 'sandbox', loaded: true, disabled: false, tools: [{ name: 'run_command', description: 'Run a shell command' }, { name: 'sandbox_list', description: '' }] },
+  { name: 'github', loaded: false, disabled: false, tools: [] },
+  { name: 'old', loaded: false, disabled: true, tools: [] },
+];
+
+test('a typed grant is checked the way the router checks it', () => {
+  for (const ok of ['*', 'sandbox', 'sandbox.*', 'sandbox.run_command', '-github.delete_*', 'admin.*', '*.read*']) {
+    assert.equal(grantProblem(ok), '', ok);
+  }
+  for (const bad of ['', '-', '.tool', 'sandbox.', '-.x', 'a b', 'sandbox. run']) {
+    assert.notEqual(grantProblem(bad), '', JSON.stringify(bad));
+  }
+  assert.equal(isDeny('-sandbox.*'), true);
+  assert.equal(isDeny('sandbox.*'), false);
+});
+
+test('the grants field suggests everything, then every server and tool of the catalog', () => {
+  const values = grantOptions(CATALOG).map((o) => o.value);
+  assert.deepEqual(values, ['*', 'admin.*', 'sandbox.*', 'sandbox.run_command', 'sandbox.sandbox_list', 'github.*', 'old.*']);
+  assert.equal(grantOptions(CATALOG).find((o) => o.value === 'sandbox.run_command').group, 'sandbox');
+  assert.deepEqual(grantOptions(null).map((o) => o.value), ['*', 'admin.*']);
+});
+
+test('servers and tools become the options of a choice', () => {
+  assert.deepEqual(serverOptions(CATALOG).map((o) => [o.value, o.hint]), [
+    ['sandbox', '2 tools'],
+    ['github', 'not read yet'],
+    ['old', 'disabled'],
+  ]);
+  assert.deepEqual(toolOptions(CATALOG, 'sandbox').map((o) => o.value), ['run_command', 'sandbox_list']);
+  assert.deepEqual(toolOptions(CATALOG, 'nope'), []);
+  assert.equal(unreadServers(CATALOG), 1); // github; a disabled server is not waiting to be read
+  assert.equal(unreadServers(null), 0);
+});
+
+test('a connection says where it comes from and when it was last seen', () => {
+  assert.equal(connectionKind({ stored: true }), 'settings saved');
+  assert.equal(connectionKind({ stored: false, last_seen: 100 }), 'signed in');
+  assert.equal(connectionKind({ stored: false }), 'token only');
+  assert.equal(agoText(1000, 1030), 'just now');
+  assert.equal(agoText(1000, 1000 + 5 * 60), '5m ago');
+  assert.equal(agoText(1000, 1000 + 2 * 3600 + 5 * 60), '2h5m ago');
+  assert.equal(agoText(null), '');
+  assert.equal(agoText(0), '');
+});
+
+test('tokens split into the ones that work and the dead ones; an identity counts what it holds', () => {
+  const claude = { name: 'claude', tokens: [{ id: 'a', state: 'active' }, { id: 'b', state: 'revoked' }, { id: 'c', state: 'expired' }] };
+  const split = splitTokens(claude);
+  assert.deepEqual(split.live.map((t) => t.id), ['a']);
+  assert.deepEqual(split.dead.map((t) => t.id), ['b', 'c']);
+  assert.deepEqual(splitTokens({}), { live: [], dead: [] });
+  assert.equal(identityLine({ connections: [claude, { name: 'cli', tokens: [{ id: 'd', state: 'active' }] }] }), '2 connections · 2 active tokens');
+  assert.equal(identityLine({ connections: [{ name: 'x' }] }), '1 connection · 0 active tokens');
+  assert.equal(identityLine({}), '0 connections · 0 active tokens');
+});
+
+import { narrowing, nameProblem } from '../src/lib/admin.js';
+
+test('names are checked the way the router checks them', () => {
+  for (const ok of ['alice', 'a', 'claude-work', 'ops.2', 'A_b-c', 'x'.repeat(64)]) assert.equal(nameProblem(ok), '', ok);
+  for (const bad of ['', '  ', '-alice', '.x', '_x', 'a b', 'a/b', 'x'.repeat(65), 'é']) assert.notEqual(nameProblem(bad), '', JSON.stringify(bad));
+});
+
+test('a connection\u2019s grants say no narrowing, nothing, or only some', () => {
+  assert.deepEqual(narrowing(null), { kind: 'none', text: '' });
+  assert.deepEqual(narrowing(undefined), { kind: 'none', text: '' });
+  assert.deepEqual(narrowing([]), { kind: 'nothing', text: '' });
+  assert.deepEqual(narrowing(['sandbox.*', '-sandbox.destroy']), { kind: 'only', text: 'sandbox.*, -sandbox.destroy' });
+  // `*` alone allows all the identity may do, which is how a narrowing is removed; `*` with a deny is still a narrowing
+  assert.deepEqual(narrowing(['*']), { kind: 'none', text: '' });
+  assert.deepEqual(narrowing(['*', '-sandbox.destroy']), { kind: 'only', text: '*, -sandbox.destroy' });
+});

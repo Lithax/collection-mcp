@@ -94,3 +94,103 @@ export function settingChanges(settings, drafts) {
   }
   return changes;
 }
+
+// -- grants and tools, for the pickers (the lists come from the router's catalog)
+
+/** A grant that takes something away: `-server.tool`. */
+export const isDeny = (grant) => String(grant).startsWith('-');
+
+/** Why a typed grant is not one, in the router's own terms, or '' when it is: `[-]server[.tool]`, globs allowed. */
+export function grantProblem(text) {
+  const grant = String(text ?? '').trim();
+  const body = grant.startsWith('-') ? grant.slice(1) : grant;
+  const dot = body.indexOf('.');
+  const server = dot < 0 ? body : body.slice(0, dot);
+  const tool = dot < 0 ? '*' : body.slice(dot + 1);
+  if (/\s/.test(grant) || !server || !tool) return 'Write server.tool, for example sandbox.* or -github.delete_*.';
+  return '';
+}
+
+/** What a grants field may suggest: everything, the admin API, then each server as `server.*` and each of its tools. */
+export function grantOptions(catalog) {
+  const out = [
+    { value: '*', group: 'Everything', hint: 'every server and every tool' },
+    { value: 'admin.*', group: 'Everything', hint: 'the admin API' },
+  ];
+  for (const s of Array.isArray(catalog) ? catalog : []) {
+    out.push({ value: `${s.name}.*`, group: s.name, hint: `all tools of ${s.name}` });
+    for (const t of s.tools ?? []) out.push({ value: `${s.name}.${t.name}`, group: s.name, hint: t.description || '' });
+  }
+  return out;
+}
+
+/** The servers of the catalog as the options of a choice. A server the router has not read yet says so. */
+export function serverOptions(catalog) {
+  return (Array.isArray(catalog) ? catalog : []).map((s) => ({
+    value: s.name,
+    label: s.name,
+    hint: s.disabled ? 'disabled' : s.loaded ? `${s.tools?.length ?? 0} tools` : 'not read yet',
+  }));
+}
+
+/** The tools of one server as the options of a choice (empty for an unknown server). */
+export function toolOptions(catalog, server) {
+  const s = (Array.isArray(catalog) ? catalog : []).find((x) => x.name === server);
+  return (s?.tools ?? []).map((t) => ({ value: t.name, label: t.name, hint: t.description || '' }));
+}
+
+/** How many servers the catalog lists without their tools (the router reads those only when asked). */
+export const unreadServers = (catalog) => (Array.isArray(catalog) ? catalog : []).filter((s) => !s.loaded && !s.disabled).length;
+
+// -- the Identities tree
+
+/** Presets for the lifetime of a token: what a person reads and the text parseDuration takes. */
+export const LIFETIMES = [
+  { value: '1d', label: '1 day' },
+  { value: '7d', label: '7 days' },
+  { value: '30d', label: '30 days' },
+  { value: '90d', label: '90 days' },
+  { value: '365d', label: '1 year' },
+];
+
+/** Where a connection comes from: settings an admin saved, a client that signed in, or only a token made for it. */
+export const connectionKind = (c) => (c.stored ? 'settings saved' : c.last_seen ? 'signed in' : 'token only');
+
+/** 'just now', '5m ago', '2h5m ago' from epoch seconds ('' when there is none). */
+export function agoText(seconds, now = Date.now() / 1000) {
+  if (typeof seconds !== 'number' || !(seconds > 0)) return '';
+  const age = Math.max(0, Math.round(now - seconds));
+  return age < 60 ? 'just now' : `${formatDuration(age)} ago`;
+}
+
+/** The tokens of a connection that still work, and the ones that do not (expired or revoked). */
+export function splitTokens(connection) {
+  const tokens = Array.isArray(connection?.tokens) ? connection.tokens : [];
+  return { live: tokens.filter((t) => t.state === 'active'), dead: tokens.filter((t) => t.state !== 'active') };
+}
+
+/** One line of what an identity holds, for its row. */
+export function identityLine(identity) {
+  const n = identity.connections?.length ?? 0;
+  const tokens = (identity.connections ?? []).reduce((sum, c) => sum + splitTokens(c).live.length, 0);
+  return `${n} ${n === 1 ? 'connection' : 'connections'} · ${tokens} active ${tokens === 1 ? 'token' : 'tokens'}`;
+}
+
+/** Why a name is not one the router accepts for an identity, connection or profile, or '' when it is (the router's own rule). */
+export function nameProblem(text) {
+  const name = String(text ?? '').trim();
+  if (!name) return 'Give it a name.';
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    return 'Use letters, digits, dots, dashes and underscores (at most 64), starting with a letter or digit.';
+  }
+  return '';
+}
+
+/** What a connection's own grants mean, for a sentence: null = no narrowing, [] = nothing allowed, a list = only those.
+ *  `*` alone allows everything the identity may do (the router matches it against every server and tool): it is how a
+ *  narrowing is taken away, since the router can replace a connection's grants but not delete them. */
+export function narrowing(grants) {
+  if (!Array.isArray(grants)) return { kind: 'none', text: '' };
+  if (grants.length === 1 && grants[0] === '*') return { kind: 'none', text: '' };
+  return grants.length ? { kind: 'only', text: grants.join(', ') } : { kind: 'nothing', text: '' };
+}
