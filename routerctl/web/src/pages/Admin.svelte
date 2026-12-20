@@ -62,7 +62,8 @@
       <p>
         The admin API only takes a token issued with <span class="mono">--use admin</span>. On the router’s machine run
         <span class="mono">python router.py auth token issue owner routerctl-admin --use admin --ttl 30d</span>, save it with
-        <span class="mono">routerctl login --name admin --admin</span>, and choose that profile in the menu at the top.
+        <span class="mono">routerctl login --name admin --admin</span> (or on the Connection page: paste it into Sign in and tick
+        “This is an admin token”), and choose that profile in the menu at the top.
       </p>
     </section>
   {:else if ids}

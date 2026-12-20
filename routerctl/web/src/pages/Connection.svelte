@@ -13,7 +13,7 @@
   let loginResult = $state(null);
   let removing = $state(''); // a profile whose removal waits for a second click
   let useFile = $state(false);
-  let form = $state({ name: 'default', url: '', token: '', token_file: '', make_default: false, verify: true });
+  let form = $state({ name: 'default', url: '', token: '', token_file: '', make_default: false, verify: true, admin: false });
 
   const s = $derived(status?.data ?? null);
   const profiles = $derived(Object.entries(config?.data?.profiles ?? {}));
@@ -55,9 +55,11 @@
     if (form.url.trim()) args.url = form.url.trim();
     if (useFile) args.token_file = form.token_file.trim();
     else args.token = form.token;
+    if (form.admin) args.admin = true;
     loginResult = await run('config.login', args);
     if (loginResult.ok) {
       form.token = '';
+      form.admin = false;
       app.profile = name;
       await refresh();
     }
@@ -211,6 +213,18 @@
       <label class="flex items-center gap-2">
         <input type="checkbox" bind:checked={form.make_default} /> Make it the default profile
       </label>
+      <div class="sm:col-span-2">
+        <label class="flex items-center gap-2">
+          <input id="login-admin" type="checkbox" bind:checked={form.admin} /> This is an admin token
+        </label>
+        <p class="hint mt-1">
+          For a token issued with <span class="mono">--use admin</span>. The router takes it on its admin API only, so it is
+          checked there, and the Admin page needs a profile like this.
+        </p>
+        {#if loginResult && !loginResult.ok && !form.admin && /admin token/.test(loginResult.message ?? '')}
+          <p class="hint mt-1" id="login-admin-hint">That looks like an admin token: tick “This is an admin token” and save again.</p>
+        {/if}
+      </div>
       <div class="sm:col-span-2 flex items-center gap-3">
         <button class="btn btn-primary" type="submit" disabled={useFile ? !form.token_file.trim() : !form.token}>
           <LogIn size={16} /> Save profile
