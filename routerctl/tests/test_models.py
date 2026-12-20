@@ -14,7 +14,7 @@ from routerctl.models.admin import AdminGateway
 from routerctl.models.mcp_http import McpHttpClient
 from routerctl.models.router import RouterGateway
 from routerctl.models.sandbox import SandboxGateway
-from routerctl.models.types import (IssuedToken, Sandbox, TokenRecord, parse_exec, to_jsonable)
+from routerctl.models.types import (IssuedToken, Sandbox, Setting, TokenRecord, parse_exec, to_jsonable)
 from routerctl.settings import ConfigStore, Settings, check_token, mask, normalize_url, resolve
 from tests.fakes import FakeRouter
 
@@ -68,6 +68,19 @@ class TestTypes(unittest.TestCase):
         self.assertEqual(TokenRecord(id="a", expires=int(now) + 100).state(now), "active")
         self.assertEqual(TokenRecord(id="a", expires=int(now) - 1).state(now), "expired")
         self.assertEqual(TokenRecord(id="a", expires=int(now) + 100, revoked=True).state(now), "revoked")
+
+    def test_a_router_setting_keeps_what_the_router_says_and_none_for_the_rest(self):
+        s = Setting.from_dict({"key": "oauth_grant_days", "value": None, "default": None, "explicit": False,
+                               "unit": "days", "minimum": 1, "maximum": 3650, "restart": True, "about": "x"})
+        self.assertEqual((s.key, s.value, s.default, s.explicit, s.unit, s.minimum, s.maximum, s.restart, s.about),
+                         ("oauth_grant_days", None, None, False, "days", 1, 3650, True, "x"))
+        odd = Setting.from_dict({"key": "max_ttl_days", "value": True, "minimum": "1"})  # a bool or a text is no number
+        self.assertEqual((odd.value, odd.minimum, odd.restart, odd.about), (None, None, False, ""))
+
+    def test_a_router_setting_without_a_key_is_a_remote_error(self):
+        for bad in ({}, {"value": 3}, "max_ttl_days", None):
+            with self.subTest(bad=bad), self.assertRaises(RemoteError):
+                Setting.from_dict(bad)
 
     def test_an_issued_token_never_appears_in_repr(self):
         issued = IssuedToken(token="mcpr_supersecret", record=TokenRecord(id="j"))
@@ -446,6 +459,56 @@ class TestAdmin(WithRouter):
         with self.assertRaises(RemoteError):
             self.admin().issue_token("alice", "x", use="root")
         self.assertEqual([r for r in self.fake.requests if r[1] == "/admin/tokens"], [])
+
+    def test_settings_are_listed_with_what_is_in_effect(self):
+        listed = {s.key: s for s in self.admin().settings()}
+        self.assertEqual(sorted(listed), ["default_ttl_days", "max_ttl_days", "oauth_access_ttl_seconds",
+                                          "oauth_grant_days", "oauth_registration_days"])
+        longest = listed["max_ttl_days"]
+        self.assertEqual((longest.value, longest.default, longest.explicit, longest.unit, longest.restart),
+                         (365, 365, False, "days", False))
+        grant = listed["oauth_grant_days"]
+        self.assertEqual((grant.value, grant.default, grant.restart), (None, None, True))  # None: the library's own
+
+    def test_settings_change_in_one_call_and_go_back_with_none(self):
+        a = self.admin()
+        saved, restart = a.set_settings({"max_ttl_days": 90, "default_ttl_days": 14})
+        by_key = {s.key: s for s in saved}
+        self.assertEqual((by_key["max_ttl_days"].value, by_key["max_ttl_days"].explicit, restart), (90, True, []))
+        self.assertEqual(self.fake.settings_set, {"max_ttl_days": 90, "default_ttl_days": 14})
+        saved, restart = a.set_settings({"max_ttl_days": None})  # None is how the router is told "back to the default"
+        self.assertEqual(({s.key: s.value for s in saved}["max_ttl_days"], restart), (365, []))
+        self.assertEqual(self.fake.settings_set, {"default_ttl_days": 14})
+
+    def test_a_setting_read_at_start_up_comes_with_the_restart_it_needs(self):
+        a = self.admin()
+        self.assertEqual(a.set_settings({"oauth_access_ttl_seconds": 21600, "max_ttl_days": 90})[1],
+                         ["oauth_access_ttl_seconds"])
+        self.assertEqual(a.set_settings({"oauth_access_ttl_seconds": 21600})[1], [])  # unchanged: nothing to restart
+        self.assertEqual(a.set_settings({"oauth_access_ttl_seconds": None})[1], ["oauth_access_ttl_seconds"])
+
+    def test_the_router_refuses_settings_it_cannot_keep_and_changes_nothing(self):
+        a = self.admin()
+        for changes, words in (({"max_ttl_days": 0}, "between 1 and 3650 days"),
+                               ({"nope": 1}, "unknown setting 'nope'"),
+                               ({"max_ttl_days": "90d"}, "whole number of days"),
+                               ({"default_ttl_days": 400}, "cannot be above max_ttl_days"),
+                               ({}, "at least one setting")):
+            with self.subTest(changes=changes), self.assertRaises(RemoteError) as ctx:
+                a.set_settings(changes)
+            self.assertIn(words, str(ctx.exception))
+        with self.assertRaises(RemoteError):
+            a.set_settings({"max_ttl_days": 90, "oauth_grant_days": 99999})  # one bad value stops the good one too
+        self.assertEqual(self.fake.settings_set, {})
+
+    def test_settings_need_an_admin_token(self):
+        user = self.admin(token="mcpr_user")
+        with self.assertRaises(AuthError) as ctx:
+            user.settings()
+        self.assertEqual(ctx.exception.exit_code, 3)
+        with self.assertRaises(AuthError):
+            user.set_settings({"max_ttl_days": 90})
+        self.assertEqual(self.fake.settings_set, {})
 
     def test_servers_are_an_object_on_the_wire_and_a_sorted_list_here(self):
         a = self.admin()

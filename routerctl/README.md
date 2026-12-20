@@ -9,6 +9,7 @@ routerctl status                       # who answers, what the token reaches, wh
 routerctl sandbox ls                   # list sandboxes
 routerctl exec --sandbox work -- make test
 routerctl file read /workspace/app/main.py --max-lines 40
+routerctl web                          # the same in a browser, on this machine
 ```
 
 ## Run it
@@ -44,8 +45,19 @@ not repeat what you typed. Use `routerctl login` (type it, pipe it in, or point 
 
 `routerctl config` shows what is in effect and the saved profiles, tokens masked, and needs no network.
 
-A token has one use (`mcp` or `admin`), so keep one profile for each: `routerctl login --name admin --token-file ...`,
-then `routerctl --profile admin admin identities`.
+A token has one use (`mcp` or `admin`), and the router takes each on one door only: an `mcp` token on its MCP endpoint
+(sandboxes, files, tools), an `admin` token on its admin API. So keep one profile for each, and save the admin one with
+`--admin`, which checks it on the admin API instead:
+
+```
+routerctl login                                   # an mcp token, checked on the MCP endpoint
+routerctl login --name admin --admin              # an admin token, checked on the admin API
+routerctl --profile admin admin identities
+```
+
+A token refused at `login` (HTTP 401) is usually expired or revoked, or was issued by another router. It can also be an
+admin token, which the MCP endpoint refuses exactly like an expired one: `login` tries the admin API before it gives up,
+says so when that accepts the token, and does not save it.
 
 ### Chat handles
 
@@ -69,7 +81,7 @@ command.
 | Sandboxes | `sandbox ls`, `show`, `create`, `start`, `stop`, `destroy`, `extend`, `backends`, `images`, `pull`, `rmi`, `defaults` |
 | Running commands | `exec`, `check`, `shell info`, `shell reset` |
 | Files | `file read`, `write`, `append`, `edit`, `ls`, `tree`, `find`, `grep`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `transfer` |
-| Administration | `admin identities`, `identity set`, `identity rm`, `connection set`, `profiles`, `profile set`, `tokens`, `token issue`, `token revoke`, `revocations`, `servers`, `manifest`, `public-key` |
+| Administration | `admin identities`, `identity set`, `identity rm`, `connection set`, `profiles`, `profile set`, `tokens`, `token issue`, `token revoke`, `revocations`, `settings`, `setting set`, `servers`, `manifest`, `public-key` |
 
 `call` reaches any tool the router can reach. `NAME=text` arguments are text; `NAME:=JSON` gives numbers, booleans, lists
 and objects: `routerctl call run_command command='ls -la' timeout_seconds:=30`.
@@ -99,6 +111,49 @@ routerctl --profile admin admin token issue alice claude --ttl 30d --label lapto
 routerctl --profile admin admin tokens --active
 routerctl --profile admin admin token revoke ID
 ```
+
+### Token and sign-in lifetimes
+
+An admin token can read and change the router's lifetimes: the same five settings as `python router.py auth settings`,
+which the router's README describes.
+
+```
+routerctl --profile admin admin settings
+routerctl --profile admin admin setting set max_ttl_days=90d default_ttl_days=14d
+routerctl --profile admin admin setting set oauth_access_ttl_seconds=6h oauth_grant_days=60d
+routerctl --profile admin admin setting set oauth_access_ttl_seconds=default      # back to the library's own value
+```
+
+A value is a number in the setting's own unit, a duration such as `90d` or `6h`, or `default`. A change is all or nothing.
+`max_ttl_days` and `default_ttl_days` apply at once; the three `oauth_*` settings are read when the router starts, and the
+command says so. Tokens that already exist keep their expiry.
+
+## Web view
+
+`routerctl web` starts a small server and opens its page in a browser. The page is a view on the same controllers as the
+command line: the connection and its profiles, the router's servers and tools, sandboxes, a terminal, and files (browse,
+view and edit, search, copy between sandboxes). Administration is not in the page yet: use `routerctl admin`.
+
+```
+routerctl web                                 # http://127.0.0.1:8787/, and opens the page
+routerctl --profile admin web --port 9000     # options before `web` apply to every request
+routerctl web --no-open                       # only print the address
+```
+
+Leave the command running while you use the page; Ctrl-C stops it. The address it prints carries a key made for this run
+(the page swaps it for a cookie), so keep it to yourself: the page can run commands in your sandboxes.
+
+- **The token never reaches the browser.** The server holds it, and the browser only talks to `127.0.0.1`. The server
+  listens on loopback only (another `--host` needs `--allow-remote`, and then something in front of it must authenticate)
+  and checks the `Host` and `Origin` headers of every request.
+- **Approvals are asked in the page.** What the router wants a person to approve (network access, risky commands) shows up
+  as a dialog. Nothing is approved by itself, and a request nobody answers within 10 minutes is not approved.
+- **No Node is needed to run it.** The built page is committed under `routerctl/views/web/static/`. Its source is in `web/`
+  (Svelte 5, Tailwind 4, lucide), built with Node 22: `cd web && npm install && npm run build`; `npm test` runs its tests.
+
+**On WSL2** routerctl opens the browser on Windows for you (`wslview`, else `explorer.exe`, else `powershell.exe`) and says
+nothing about browsers it could not find. Windows reaches the server on `localhost` as long as WSL's localhost
+forwarding is on, which it is by default. If no browser opens, routerctl says so: paste the printed address into Edge.
 
 ## Output and exit codes
 
@@ -131,6 +186,7 @@ Three layers, and nothing imports upward:
 routerctl/models/        talk to the router: MCP over HTTP, the router's own tools, the sandbox tools, the /admin API
 routerctl/controllers/   plain arguments in, a Result out; never print, never read the terminal
 routerctl/views/cli/     the command line: parser, commands, renderers
+routerctl/views/web/     the web view: a small server and the built page (its source is in web/)
 ```
 
 A controller returns a `Result` (`ok`, `kind`, `data`, `message`, `hint`, `exit_code`, `notes`); `kind` says what `data`
@@ -146,7 +202,8 @@ python3 -B -m unittest discover -s tests -t .
 ```
 
 No dependencies and no real router: the tests start a fake one on 127.0.0.1 (`tests/fakes.py`) that speaks the router's
-wire formats, including approvals and the admin API.
+wire formats, including approvals and the admin API. The web server is tested the same way (`tests/test_web.py`); the
+page's own tests need Node: `cd web && npm test`.
 
 To check that the fake still matches the real thing, `tests/smoke_router.py` starts a throwaway copy of the router
 (`../router/router.py`, with its own auth store and `ROUTER_AUTH=required`, on 127.0.0.1:18777), issues tokens with the

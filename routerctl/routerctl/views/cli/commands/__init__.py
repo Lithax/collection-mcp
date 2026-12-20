@@ -14,6 +14,7 @@ GROUP_HELP: dict[tuple[str, ...], str] = {
     ("admin", "identity"): "identities",
     ("admin", "connection"): "connections of an identity",
     ("admin", "profile"): "router profiles",
+    ("admin", "setting"): "token and sign-in lifetimes",
     ("admin", "token"): "tokens",
 }
 

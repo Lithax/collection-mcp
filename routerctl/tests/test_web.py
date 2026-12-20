@@ -249,6 +249,18 @@ class TestCalls(WebCase):
         self.assertFalse(refused["ok"])
         self.assertEqual(refused["exit_code"], 3)
 
+    def test_the_page_can_save_an_admin_token_as_such(self):
+        web = self.start_web(ROUTERCTL_TOKEN=None)
+        plain = self.call("config.login", {"name": "adm", "token": self.ADMIN}, web=web)  # checked on the MCP endpoint
+        self.assertFalse(plain["ok"])
+        self.assertIn("admin token", plain["message"])
+        self.assertIn("--admin", plain["hint"])
+        saved = self.call("config.login", {"name": "adm", "token": self.ADMIN, "admin": True}, web=web)
+        self.assertTrue(saved["ok"], saved)
+        self.assertIn("accepted an admin token", saved["message"])
+        self.assertNotIn(self.ADMIN, json.dumps(self.call("config.show", profile="adm", web=web)))
+        self.assertTrue(self.call("admin.servers", profile="adm", web=web)["ok"])
+
 
 class TestAdmin(WebCase):
     def setUp(self) -> None:
@@ -278,6 +290,24 @@ class TestAdmin(WebCase):
         self.assertTrue(r["ok"], r)
         names = [i["name"] for i in self.call("admin.identities", web=self.admin)["data"]]
         self.assertEqual(sorted(names), ["alice", "bob"])
+
+    def test_settings_are_read_and_changed_and_a_restart_is_announced(self):
+        listed = self.call("admin.settings", web=self.admin)
+        self.assertEqual((listed["ok"], listed["kind"]), (True, "settings"))
+        by_key = {s["key"]: s for s in listed["data"]}
+        self.assertEqual((by_key["max_ttl_days"]["value"], by_key["oauth_grant_days"]["restart"]), (365, True))
+        saved = self.call("admin.set_settings", {"changes": {"max_ttl_days": "90d", "oauth_grant_days": 60}}, web=self.admin)
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual({s["key"]: s["value"] for s in saved["data"]}["max_ttl_days"], 90)
+        self.assertEqual(len(saved["notes"]), 1)
+        self.assertIn("oauth_grant_days", saved["notes"][0])
+        refused = self.call("admin.set_settings", {"changes": {"default_ttl_days": 999}}, web=self.admin)
+        self.assertEqual((refused["ok"], refused["exit_code"]), (False, 1))
+        self.assertIn("cannot be above max_ttl_days", refused["message"])
+
+    def test_a_user_token_may_not_change_settings(self):
+        r = self.call("admin.set_settings", {"changes": {"max_ttl_days": 90}})
+        self.assertEqual((r["ok"], r["exit_code"]), (False, 3))
 
     def test_a_user_token_may_not_administer(self):
         r = self.call("admin.identities")

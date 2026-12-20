@@ -205,6 +205,72 @@ def run(mcp: str, admin: str) -> None:
     check("admin revocations lists the id", rec.get("id") in str(expect(
         "admin revocations", ctl("admin", "revocations", token=admin), kind="revocations")["data"]))
 
+    print("lifetimes (token: use=admin)")
+    shown = expect("admin settings", ctl("admin", "settings", token=admin), kind="settings")["data"]
+    by_key = {s.get("key"): s for s in shown if isinstance(s, dict)}
+    check("the five editable lifetimes are listed", set(by_key) == {"max_ttl_days", "default_ttl_days", "oauth_access_ttl_seconds",
+          "oauth_grant_days", "oauth_registration_days"}, str(sorted(by_key)))
+    check("a fresh router allows 365 days and gives 30", (by_key.get("max_ttl_days", {}).get("value"),
+          by_key.get("default_ttl_days", {}).get("value")) == (365, 30), str(shown)[:200])
+    check("only the oauth_* ones need a restart", {k for k, s in by_key.items() if s.get("restart")} ==
+          {k for k in by_key if k.startswith("oauth_")}, str({k: s.get("restart") for k, s in by_key.items()}))
+
+    def lifetimes() -> dict:
+        got = expect("admin settings", ctl("admin", "settings", token=admin), kind="settings")["data"]
+        return {s.get("key"): s.get("value") for s in got if isinstance(s, dict)}
+
+    expect("an mcp token may not read them -> exit 3", ctl("admin", "settings", token=mcp), code=3)
+    expect("admin setting set max_ttl_days=90d default_ttl_days=14", ctl(
+        "admin", "setting", "set", "max_ttl_days=90d", "default_ttl_days=14", token=admin), kind="settings")
+    now = lifetimes()
+    check("max 90 and default 14 are in effect", (now.get("max_ttl_days"), now.get("default_ttl_days")) == (90, 14), str(now))
+    issued = expect("a token issued without --ttl", ctl("admin", "token", "issue", "smoke", "extra", token=admin), kind="token")
+    days = (((issued.get("data") or {}).get("record") or {}).get("expires", 0) - time.time()) / 86400
+    check("it lives the default 14 days", abs(days - 14) < 0.01, f"{days:.3f} days")
+    expect("--ttl 120d is above the maximum -> exit 1", ctl(
+        "admin", "token", "issue", "smoke", "extra", "--ttl", "120d", token=admin), code=1)
+    expect("a default above the maximum is refused -> exit 1", ctl(
+        "admin", "setting", "set", "default_ttl_days=200", token=admin), code=1)
+    expect("an unknown key is refused -> exit 2", ctl(
+        "admin", "setting", "set", "max_ttl_days=30d", "nope=1", token=admin), code=2)
+    now = lifetimes()
+    check("a refused change changed nothing", (now.get("max_ttl_days"), now.get("default_ttl_days")) == (90, 14), str(now))
+    expect("oauth lifetimes are accepted (they apply after a restart)", ctl(
+        "admin", "setting", "set", "oauth_access_ttl_seconds=6h", "oauth_grant_days=60d", token=admin), kind="settings")
+    now = lifetimes()
+    check("6h is 21600 seconds and 60d is 60 days", (now.get("oauth_access_ttl_seconds"), now.get("oauth_grant_days")) ==
+          (21600, 60), str(now))
+    expect("'default' puts every one back", ctl(
+        "admin", "setting", "set", "max_ttl_days=default", "default_ttl_days=default", "oauth_access_ttl_seconds=default",
+        "oauth_grant_days=default", token=admin), kind="settings")
+    now = lifetimes()
+    check("back to 365 and 30, the oauth ones unset", (now.get("max_ttl_days"), now.get("default_ttl_days"),
+          now.get("oauth_access_ttl_seconds"), now.get("oauth_grant_days")) == (365, 30, None, None), str(now))
+
+    print("login (the router takes each token on one door)")
+
+    def keep(name: str, token: str) -> str:
+        path = tmp / name
+        path.write_text(token + "\n", encoding="utf-8")
+        path.chmod(0o600)
+        return str(path)
+
+    mcp_file, admin_file, wrong_file = keep("mcp.token", mcp), keep("admin.token", admin), keep("wrong.token", "mcpr_wrong")
+    expect("login with an mcp token", ctl("login", "--name", "tools", "--token-file", mcp_file), kind="message")
+    doc = expect("login with an admin token, without --admin -> exit 3", ctl(
+        "login", "--name", "oops", "--token-file", admin_file), code=3)
+    check("...it is called an admin token", "admin token" in str(doc.get("message")), str(doc.get("message"))[:160])
+    check("...and `--admin` is what the hint offers", "--admin" in str(doc.get("hint")), str(doc.get("hint"))[:160])
+    saved = json.loads((tmp / "ctl.json").read_text(encoding="utf-8")).get("profiles", {})
+    check("...and nothing was saved under that name", "oops" not in saved, str(sorted(saved)))
+    expect("login --admin with an admin token", ctl("login", "--name", "adm", "--admin", "--token-file", admin_file), kind="message")
+    expect("login --admin with an mcp token -> exit 3", ctl(
+        "login", "--name", "adm2", "--admin", "--token-file", mcp_file), code=3)
+    doc = expect("login with a wrong token -> exit 3", ctl("login", "--name", "bad", "--token-file", wrong_file), code=3)
+    check("...it is not called an admin token", "admin token" not in str(doc.get("message")), str(doc.get("message"))[:160])
+    expect("the saved admin profile runs admin commands", ctl("--profile", "adm", "admin", "identities"), kind="identities")
+    expect("the saved mcp profile runs the router's tools", ctl("--profile", "tools", "status"), kind="status")
+
 
 if __name__ == "__main__":
     main()

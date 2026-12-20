@@ -17,7 +17,7 @@ from typing import Any, Callable
 from .. import __version__
 from ..errors import AuthError, CtlError, RemoteError, TransportError
 from .mcp_http import make_opener
-from .types import Connection, ConfiguredServer, Identity, IssuedToken, Profile, TokenRecord
+from .types import Connection, ConfiguredServer, Identity, IssuedToken, Profile, Setting, TokenRecord
 
 Debug = Callable[[str], None]
 
@@ -97,6 +97,20 @@ class AdminGateway:
     def revocations(self) -> list[str]:
         data = self._object(self._send("GET", "/admin/revocations"), "revoked", list)
         return [str(x) for x in data]
+
+    # -- settings (token and sign-in lifetimes) --------------------------------------------------
+    def settings(self) -> list[Setting]:
+        data = self._object(self._send("GET", "/admin/settings"), "settings", list)
+        return [Setting.from_dict(d) for d in data]
+
+    def set_settings(self, changes: dict[str, int | None]) -> tuple[list[Setting], list[str]]:
+        """Change settings in one call (all or nothing). None puts a setting back to its default.
+
+        Returns the settings now in effect and the keys that only take effect after a router restart."""
+        reply = self._send("PUT", "/admin/settings", {"settings": changes})  # not _clean(): None means "reset" here
+        listed = [Setting.from_dict(d) for d in self._object(reply, "settings", list)]
+        restart = reply.get("restart_needed")
+        return listed, [str(k) for k in restart] if isinstance(restart, list) else []
 
     # -- servers and keys ------------------------------------------------------------------------
     def servers(self) -> list[ConfiguredServer]:

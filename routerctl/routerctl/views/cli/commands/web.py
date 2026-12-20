@@ -24,11 +24,12 @@ def _web_args(p: argparse.ArgumentParser) -> None:
 
 @COMMANDS.add(
     "web", "serve a web page for everything this command line does", configure=_web_args,
-    description="Start a small local server and open its page in a browser. The page is a view on the same controllers\n"
-                "as this command line: connection and profiles, the router's servers and tools, sandboxes, a terminal,\n"
-                "files, and administration. The token stays in this process; the browser only talks to localhost.\n"
-                "The address printed carries a random key for this run. Options given before `web` (--profile, --url,\n"
-                "--token-file, ...) apply to every request. Stop it with Ctrl-C.",
+    description="Start a small local server and open its page in a browser (on WSL: the browser on Windows). The page is\n"
+                "a view on the same controllers as this command line: connection and profiles, the router's servers and\n"
+                "tools, sandboxes, a terminal, files, and administration. The token stays in this process; the browser only\n"
+                "talks to localhost. The address printed carries a random key for this run. Leave this command running\n"
+                "while you use the page; stop it with Ctrl-C. If no browser can be opened from here, paste the address into\n"
+                "one. Options given before `web` (--profile, --url, --token-file, ...) apply to every request.",
     epilog="examples:\n  routerctl web\n  routerctl --profile admin web --port 9000 --no-open")
 def web(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
     if not 0 <= a.port <= 65535:

@@ -23,6 +23,7 @@ a layout without guessing:
   text            str: file contents, a directory listing, a diff, a server's own words
   identities      list[Identity]
   profiles        list[Profile]
+  settings        list[Setting]: the router's lifetimes (token ceiling and default, sign-in), with what is in effect
   tokens          list[TokenRecord]
   token           IssuedToken (shown once; Result.notes say so)
   revocations     list[str]

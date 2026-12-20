@@ -23,6 +23,8 @@ def config(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
 def _login_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--name", metavar="PROFILE", help="the profile to save (default: the one in use)")
     p.add_argument("--default", dest="make_default", action="store_true", help="make it the default profile")
+    p.add_argument("--admin", action="store_true",
+                   help="the token is for administration (issued with --use admin): check it against the admin API")
     p.add_argument("--no-verify", action="store_true", help="save without asking the router to accept the token first")
 
 
@@ -30,15 +32,19 @@ def _login_args(p: argparse.ArgumentParser) -> None:
     "login", "save a router URL and token as a profile", configure=_login_args,
     description="Save a profile. The router is asked to accept the token first, and nothing is saved when it refuses.\n"
                 "The token is never a flag (it would land in shell history): type or paste it when asked, pipe it in,\n"
-                "or point at a file with --token-file, which saves only the path.",
+                "or point at a file with --token-file, which saves only the path.\n"
+                "A token has one use. An admin token (issued with --use admin) works for the admin commands only, and\n"
+                "the router refuses it on its MCP endpoint: save it with --admin, as a profile of its own, and use it\n"
+                "with --profile. Without --admin an admin token is recognised and reported, not saved.",
     epilog="examples:\n"
            "  routerctl login --url http://172.17.0.1:10443\n"
-           "  routerctl login --name admin --token-file ~/.router-admin-token\n"
+           "  routerctl login --name admin --admin --token-file ~/.router-admin-token\n"
+           "  routerctl --profile admin admin tokens\n"
            "  cat my-token.txt | routerctl login --default")
 def login(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
     token = None if a.token_file else term.read_secret("Token (input is hidden): ")
     return ctl.config.login(a.name or ctl.settings.profile, token=token, token_file=a.token_file,
-                            make_default=a.make_default, verify=not a.no_verify)
+                            make_default=a.make_default, verify=not a.no_verify, admin=a.admin)
 
 
 def _logout_args(p: argparse.ArgumentParser) -> None:

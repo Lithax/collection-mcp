@@ -6,8 +6,9 @@ import os
 import unittest
 
 from routerctl.controllers import Controllers, Result
+from routerctl.controllers.config import Config
 from routerctl.controllers.result import Controller
-from routerctl.errors import AuthError, UsageError
+from routerctl.errors import AuthError, RemoteError, TransportError, UsageError
 from routerctl.settings import ConfigStore, Settings
 from tests.support import RouterCase, closed_port
 
@@ -260,6 +261,67 @@ class TestAdminController(ControllerCase):
         self.assertEqual([t.id for t in ctl.admin.tokens(active_only=True).data], [every[1].id])
         self.assertEqual(ctl.admin.revocations().data, [every[0].id])
 
+    def test_settings_are_listed_with_what_is_in_effect(self):
+        r = self.admin().admin.settings()
+        self.assertEqual((r.ok, r.kind), (True, "settings"))
+        self.assertEqual([s.key for s in r.data][:2], ["max_ttl_days", "default_ttl_days"])
+        self.assertEqual({s.key: s.value for s in r.data}["max_ttl_days"], 365)
+
+    def test_a_setting_may_be_a_number_or_a_duration_and_lands_in_its_own_unit(self):
+        r = self.admin().admin.set_settings({"max_ttl_days": "90d", "default_ttl_days": 14,
+                                             "oauth_access_ttl_seconds": "6h", "oauth_grant_days": "2w",
+                                             "oauth_registration_days": "45"})
+        self.assertTrue(r.ok, r)
+        self.assertEqual(self.fake.settings_set, {"max_ttl_days": 90, "default_ttl_days": 14,
+                                                  "oauth_access_ttl_seconds": 21600, "oauth_grant_days": 14,
+                                                  "oauth_registration_days": 45})
+        self.assertEqual((r.kind, {s.key: s.value for s in r.data}["oauth_access_ttl_seconds"]), ("settings", 21600))
+        self.assertEqual(r.message, "saved max_ttl_days, default_ttl_days, oauth_access_ttl_seconds, oauth_grant_days, "
+                                    "oauth_registration_days")
+
+    def test_default_and_none_put_a_setting_back(self):
+        ctl = self.admin()
+        ctl.admin.set_settings({"max_ttl_days": 90, "oauth_grant_days": 60})
+        r = ctl.admin.set_settings({"max_ttl_days": "default", "oauth_grant_days": None})
+        self.assertTrue(r.ok, r)
+        self.assertEqual(self.fake.settings_set, {})
+        self.assertTrue(ctl.admin.set_settings({"max_ttl_days": 90}).ok)
+        self.assertTrue(ctl.admin.set_settings({"max_ttl_days": " Reset "}).ok)
+        self.assertEqual(self.fake.settings_set, {})
+
+    def test_only_the_settings_read_at_start_up_ask_for_a_restart(self):
+        ctl = self.admin()
+        self.assertEqual(ctl.admin.set_settings({"max_ttl_days": 90}).notes, ())
+        one = ctl.admin.set_settings({"oauth_access_ttl_seconds": "1h"})
+        self.assertEqual(one.notes, ("oauth_access_ttl_seconds is read when the router starts: restart the router for it "
+                                     "to apply.",))
+        two = ctl.admin.set_settings({"oauth_grant_days": 30, "oauth_registration_days": 30})
+        self.assertEqual(two.notes, ("oauth_grant_days, oauth_registration_days are read when the router starts: restart "
+                                     "the router for them to apply.",))
+
+    def test_a_mistake_in_a_setting_is_caught_before_anything_is_changed(self):
+        ctl = self.admin()
+        for changes in ({}, {"nope": 1}, {"max_ttl_days": "soon"}, {"max_ttl_days": "36h"}, {"max_ttl_days": True},
+                        {"max_ttl_days": 90, "oauth_grant_days": "2.5d"}):
+            with self.subTest(changes=changes):
+                self.failed(ctl.admin.set_settings(changes), 2)
+        self.assertIn("max_ttl_days", self.failed(ctl.admin.set_settings({"nope": 1}), 2).hint)
+        self.assertIn("whole days", self.failed(ctl.admin.set_settings({"max_ttl_days": "36h"}), 2).message)
+        self.assertEqual(self.fake.settings_set, {})
+        self.assertNotIn(("PUT", "/admin/settings"), self.fake.requests)
+
+    def test_the_routers_own_reason_is_kept_when_it_refuses_a_setting(self):
+        ctl = self.admin()
+        self.assertIn("cannot be above max_ttl_days", self.failed(ctl.admin.set_settings({"default_ttl_days": 400}), 1).message)
+        self.assertIn("between 1 and 3650 days", self.failed(ctl.admin.set_settings({"oauth_grant_days": 99999}), 1).message)
+        self.assertEqual(self.fake.settings_set, {})
+
+    def test_settings_need_an_admin_token(self):
+        ctl = self.controllers(token="mcpr_user")
+        for r in (ctl.admin.settings(), ctl.admin.set_settings({"max_ttl_days": 90})):
+            self.assertEqual((r.ok, r.exit_code), (False, 3))
+        self.assertEqual(self.fake.settings_set, {})
+
     def test_a_server_without_a_manifest_is_a_message_with_no_data(self):
         r = self.admin().admin.manifest("files")
         self.assertEqual((r.ok, r.kind, r.data, r.message), (True, "manifest", None, "files has no manifest"))
@@ -292,6 +354,57 @@ class TestConfigController(ControllerCase):
         r = self.controllers().config.login("p", token="mcpr_wrong")
         self.assertEqual((r.ok, r.exit_code), (False, 3))
         self.assertFalse(self.config.exists())
+
+    def test_an_admin_token_is_reported_as_one_and_not_saved(self):
+        r = self.controllers().config.login("p", token=self.ADMIN)
+        self.failed(r, 3)
+        self.assertIn("admin token", r.message)
+        self.assertIn("login --name admin --admin", r.hint)
+        self.assertFalse(self.config.exists())
+        self.assertEqual(self.fake.requests[-1], ("GET", "/admin/servers"))  # the admin door was tried after the MCP door
+
+    def test_a_token_neither_door_accepts_is_just_refused(self):
+        r = self.failed(self.controllers().config.login("p", token="mcpr_wrong"), 3)
+        self.assertNotIn("admin token", r.message)
+        self.assertIn("expired, revoked or meant for another router", r.hint)
+        self.assertIn(("GET", "/admin/servers"), self.fake.requests)
+
+    def test_any_failure_of_the_admin_door_only_means_no(self):
+        class Down:
+            def __init__(self, error):
+                self.error = error
+
+            def servers(self):
+                raise self.error
+
+        class Probe:
+            def __init__(self, error):
+                self.admin = Down(error)
+
+        for error in (TransportError("unreachable"), RemoteError("not JSON"), AuthError("403")):
+            with self.subTest(error=type(error).__name__):
+                self.assertFalse(Config._opens_admin_door(Probe(error)))
+
+    def test_admin_login_asks_the_admin_api_and_not_the_mcp_endpoint(self):
+        r = self.controllers().config.login("adm", token=self.ADMIN, admin=True)
+        self.assertTrue(r.ok, r)
+        self.assertIn("accepted an admin token", r.message)
+        self.assertIn("routerctl --profile adm admin tokens", " ".join(r.notes))
+        self.assertEqual(self.fake.requests, [("GET", "/admin/servers")])
+        saved = ConfigStore(self.config, env={}).profiles()["adm"]
+        self.assertEqual(saved["token"], self.ADMIN)
+
+    def test_admin_login_refuses_a_token_that_may_not_administer(self):
+        r = self.failed(self.controllers().config.login("adm", token="mcpr_user", admin=True), 3)
+        self.assertIn("does not accept this token as an admin token", r.message)
+        self.assertIn("--use admin", r.hint)
+        self.assertFalse(self.config.exists())
+
+    def test_admin_login_without_checking_saves_without_contacting_the_router(self):
+        r = self.controllers().config.login("adm", token=self.ADMIN, admin=True, verify=False)
+        self.assertTrue(r.ok, r)
+        self.assertNotIn("accepted", r.message)
+        self.assertEqual(self.fake.requests, [])
 
     def test_show_masks_the_tokens_it_lists(self):
         ctl = self.controllers()

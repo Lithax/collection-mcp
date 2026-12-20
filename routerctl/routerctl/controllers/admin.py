@@ -9,13 +9,39 @@ from typing import Any
 
 from ..errors import UsageError
 from ..models.admin import TOKEN_USES
+from ..models.types import Setting
+from ..units import parse_duration
 from .context import Context
 from .result import Controller, Result
+
+_RESET_WORDS = ("default", "reset", "none")
 
 
 def _need(value: str, what: str) -> None:
     if not (value or "").strip():
         raise UsageError(f"the {what} is empty")
+
+
+def _setting_value(spec: Setting, raw: Any) -> int | None:
+    """What a person typed for one setting, as the whole number the router wants.
+
+    None or 'default' puts it back to its default; a bare number is in the setting's own unit (days or seconds); a
+    duration such as 90d or 6h is converted (a setting in days takes whole days only)."""
+    if raw is None or (isinstance(raw, str) and raw.strip().lower() in _RESET_WORDS):
+        return None
+    if isinstance(raw, bool):
+        raise UsageError(f"{spec.key}: not a number: {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip().lower()
+    if text.isdigit():
+        return int(text)
+    seconds = parse_duration(text)
+    if spec.unit == "days":
+        if seconds % 86400:
+            raise UsageError(f"{spec.key} is in whole days", hint="write a number of days or something like 90d")
+        return seconds // 86400
+    return seconds
 
 
 class Admin(Controller):
@@ -90,6 +116,33 @@ class Admin(Controller):
 
     def revocations(self) -> Result:
         return Result.success("revocations", self.ctx.admin.revocations())
+
+    # -- settings (the lifetimes of tokens and of the router's own sign-in)
+    def settings(self) -> Result:
+        """The settings an admin token may change, with what is in effect."""
+        return Result.success("settings", self.ctx.admin.settings())
+
+    def set_settings(self, changes: dict[str, Any]) -> Result:
+        """Change one or more settings in one call; all or nothing.
+
+        A value is a whole number in the setting's unit, a duration such as 90d or 6h, or None / 'default' to go back
+        to the default. The router checks the range and that default_ttl_days stays within max_ttl_days."""
+        if not isinstance(changes, dict) or not changes:
+            raise UsageError("name at least one setting to change", hint="for example max_ttl_days=90d")
+        known = {s.key: s for s in self.ctx.admin.settings()}
+        body: dict[str, int | None] = {}
+        for key, raw in changes.items():
+            spec = known.get(key)
+            if spec is None:
+                raise UsageError(f"the router has no editable setting {key!r}", hint="it has: " + ", ".join(known))
+            body[key] = _setting_value(spec, raw)
+        saved, restart = self.ctx.admin.set_settings(body)
+        notes: tuple[str, ...] = ()
+        if restart:
+            many = len(restart) > 1
+            notes = (f"{', '.join(restart)} {'are' if many else 'is'} read when the router starts: restart the router for "
+                     f"{'them' if many else 'it'} to apply.",)
+        return Result.success("settings", saved, message=f"saved {', '.join(body)}", notes=notes)
 
     # -- servers and keys
     def servers(self) -> Result:

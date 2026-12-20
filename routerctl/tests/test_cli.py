@@ -268,6 +268,30 @@ class TestProfiles(RouterCase):
         self.assertFalse(self.config.exists())
         self.assertNotIn("wrong", r.out + r.err)
 
+    def test_login_says_when_the_token_is_an_admin_token(self):
+        r = self.login("work", self.ADMIN + "\n")
+        self.assertEqual(r.code, 3)
+        self.assertIn("this is an admin token", r.err)
+        self.assertIn("routerctl login --name admin --admin", r.err)
+        self.assertFalse(self.config.exists())
+        self.assertNotIn(self.ADMIN, r.out + r.err)
+
+    def test_login_admin_checks_the_admin_api_and_the_profile_then_runs_admin_commands(self):
+        r = self.login("admin", self.ADMIN + "\n", "--admin")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("saved profile admin", r.out)
+        self.assertIn("accepted an admin token", r.out)
+        self.assertIn("routerctl --profile admin admin tokens", r.err)
+        self.assertEqual(self.fake.requests, [("GET", "/admin/servers")])
+        later = self.run_cli("--profile", "admin", "admin", "servers", ROUTERCTL_TOKEN=None, ROUTERCTL_URL=None)
+        self.assertEqual(later.code, 0, later.err)
+
+    def test_login_admin_refuses_a_plain_token(self):
+        r = self.login("admin", "mcpr_user\n", "--admin")
+        self.assertEqual(r.code, 3)
+        self.assertIn("does not accept this token as an admin token", r.err)
+        self.assertFalse(self.config.exists())
+
     def test_login_can_skip_the_check(self):
         offline = f"http://127.0.0.1:{closed_port()}"
         r = self.login("offline", "mcpr_user\n", "--no-verify", "--url", offline)
@@ -729,6 +753,72 @@ class TestAdmin(RouterCase):
         r = self.run_admin("admin", "token", "revoke", "nosuchid")
         self.assertEqual((r.code, r.out), (1, ""))
         self.assertIn("unknown token", r.err)
+
+    def test_the_settings_are_shown_with_their_range_and_what_needs_a_restart(self):
+        r = self.run_admin("admin", "settings")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertRegex(r.out, r"SETTING\s+VALUE\s+STATE\s+RANGE\s+NOTE")
+        self.assertRegex(r.out, r"max_ttl_days\s+365d\s+default\s+1d to 3650d")
+        self.assertRegex(r.out, r"oauth_access_ttl_seconds\s+library default\s+default\s+1m to 366d\s+needs a router restart")
+        self.assertIn("max_ttl_days: the longest expiry", r.err)
+
+    def test_settings_as_json_are_one_document(self):
+        r = self.run_admin("admin", "settings", "--json")
+        doc = r.json()
+        by_key = {s["key"]: s for s in doc["data"]}
+        self.assertEqual((r.code, doc["kind"], by_key["max_ttl_days"]["value"], by_key["oauth_grant_days"]["restart"]),
+                         (0, "settings", 365, True))
+
+    def test_settings_are_changed_in_one_call_and_a_restart_is_announced(self):
+        r = self.run_admin("admin", "setting", "set", "max_ttl_days=90d", "default_ttl_days=14d")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("saved max_ttl_days, default_ttl_days", r.err)
+        self.assertNotIn("restart", r.err)
+        self.assertRegex(r.out, r"max_ttl_days\s+90d\s+set")
+        self.assertEqual(self.fake.settings_set, {"max_ttl_days": 90, "default_ttl_days": 14})
+        later = self.run_admin("admin", "setting", "set", "oauth_access_ttl_seconds=6h", "oauth_grant_days=60d")
+        self.assertEqual(later.code, 0, later.err)
+        self.assertIn("restart the router", later.err)
+        self.assertEqual((self.fake.settings_set["oauth_access_ttl_seconds"], self.fake.settings_set["oauth_grant_days"]),
+                         (21600, 60))
+
+    def test_default_puts_a_setting_back(self):
+        self.run_admin("admin", "setting", "set", "max_ttl_days=90")
+        r = self.run_admin("admin", "setting", "set", "max_ttl_days=default")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertEqual(self.fake.settings_set, {})
+        self.assertRegex(r.out, r"max_ttl_days\s+365d\s+default")
+
+    def test_the_ceiling_can_be_lowered_from_here_and_the_router_then_holds_it(self):
+        self.run_admin("admin", "setting", "set", "max_ttl_days=60d")
+        refused = self.run_admin("admin", "token", "issue", "alice", "claude", "--ttl", "90d")
+        self.assertEqual((refused.code, refused.out), (1, ""))
+        self.assertIn("60 days", refused.err)
+        self.assertEqual(self.fake.token_records, {})
+        self.assertEqual(self.run_admin("admin", "token", "issue", "alice", "claude", "--ttl", "60d").code, 0)
+
+    def test_a_token_without_an_expiry_gets_the_default_setting(self):
+        self.run_admin("admin", "setting", "set", "default_ttl_days=7d")
+        self.run_admin("admin", "token", "issue", "alice", "claude")
+        record = next(iter(self.fake.token_records.values()))
+        self.assertLess(abs(record["expires"] - (time.time() + 7 * 86400)), 120)
+
+    def test_setting_mistakes_are_usage_errors_and_change_nothing(self):
+        for argv in (("max_ttl_days",), ("=90",), ("max_ttl_days=",), ("max_ttl_days=soon",), ("max_ttl_days=36h",),
+                     ("nope=1",)):
+            with self.subTest(argv=argv):
+                r = self.run_admin("admin", "setting", "set", *argv)
+                self.assertEqual((r.code, r.out), (2, ""))
+        self.assertEqual(self.run_admin("admin", "setting", "set").code, 2)  # nothing named
+        self.assertEqual(self.fake.settings_set, {})
+        self.assertNotIn(("PUT", "/admin/settings"), self.fake.requests)
+
+    def test_a_token_that_may_not_administer_cannot_read_or_change_the_settings(self):
+        for argv in (("admin", "settings"), ("admin", "setting", "set", "max_ttl_days=90")):
+            with self.subTest(argv=argv):
+                r = self.run_cli(*argv)
+                self.assertEqual((r.code, r.out), (3, ""))
+        self.assertEqual(self.fake.settings_set, {})
 
     def test_configured_servers_and_manifests(self):
         servers = self.run_admin("admin", "servers")

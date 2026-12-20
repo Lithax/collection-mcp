@@ -22,6 +22,14 @@ from typing import Any
 PROTOCOL = "2025-06-18"
 PEM = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA\n-----END PUBLIC KEY-----\n"
 MAX_TTL = 365 * 86400
+# What the router lets an admin token change (router/rauth.py EDITABLE): key, unit, minimum, maximum, default, restart, about.
+SETTING_SPECS: list[tuple[str, str, int, int, int | None, bool, str]] = [
+    ("max_ttl_days", "days", 1, 3650, 365, False, "the longest expiry a token may have"),
+    ("default_ttl_days", "days", 1, 3650, 30, False, "the expiry a new token gets when none is asked for"),
+    ("oauth_access_ttl_seconds", "seconds", 60, 366 * 86400, None, True, "how long a sign-in access token works"),
+    ("oauth_grant_days", "days", 1, 3650, None, True, "how long an app stays signed in through refresh"),
+    ("oauth_registration_days", "days", 1, 3650, None, True, "how long a client registration is kept"),
+]
 
 
 def _sandbox(name: str, state: str = "running", **extra: Any) -> dict[str, Any]:
@@ -91,6 +99,7 @@ class FakeRouter:
                                                                                 "disabled": False}}}}
         self.profiles: dict[str, Any] = {"lean": {"expose": ["call"], "exposable": ["sandbox.*"], "alias": {}}}
         self.token_records: dict[str, dict[str, Any]] = {}
+        self.settings_set: dict[str, int] = {}  # what PUT /admin/settings stored (the rest is the default)
         self.slow_seconds = 0.0  # a `slow` tool call sleeps this long
         self._pending: dict[int, queue.Queue] = {}
         self._elicit_id = 1000
@@ -687,6 +696,8 @@ class FakeRouter:
             status, payload = self._admin_profiles(method, parts, body)
         elif kind == "tokens":
             status, payload = self._admin_tokens(method, parts, body)
+        elif kind == "settings":
+            status, payload = self._admin_settings(method, parts, body)
         elif kind == "revocations" and method == "GET":
             status, payload = 200, {"revoked": sorted(j for j, t in self.token_records.items() if t.get("revoked"))}
         elif kind == "servers" and method == "GET":
@@ -749,6 +760,53 @@ class FakeRouter:
             return 200, {"profile": parts[2], **item}
         return 404, None
 
+    def setting(self, key: str) -> int:
+        spec = next(s for s in SETTING_SPECS if s[0] == key)
+        return self.settings_set.get(key, spec[4])  # type: ignore[return-value]
+
+    def _settings_view(self) -> list[dict[str, Any]]:
+        return [{"key": k, "value": self.settings_set.get(k, d), "default": d, "explicit": k in self.settings_set,
+                 "unit": unit, "minimum": lo, "maximum": hi, "restart": restart, "about": about}
+                for k, unit, lo, hi, d, restart, about in SETTING_SPECS]
+
+    def _admin_settings(self, method: str, parts: list[str], body: dict[str, Any]) -> tuple[int, Any]:
+        if len(parts) != 2 or method not in ("GET", "PUT"):
+            return 404, None
+        if method == "GET":
+            return 200, {"settings": self._settings_view()}
+        changes = body.get("settings")
+        if not isinstance(changes, dict):
+            return 400, {"error": 'send {"settings": {"max_ttl_days": 90}}'}
+        if not changes:
+            return 400, {"error": "give at least one setting to change"}
+        specs = {s[0]: s for s in SETTING_SPECS}
+        for key, value in changes.items():
+            if key not in specs:
+                return 400, {"error": f"unknown setting '{key}'; the editable ones are: {', '.join(specs)}"}
+            if value is None:
+                continue
+            _, unit, lo, hi, _d, _r, _a = specs[key]
+            if isinstance(value, bool) or not isinstance(value, int):
+                return 400, {"error": f"{key} must be a whole number of {unit}"}
+            if not lo <= value <= hi:
+                return 400, {"error": f"{key} must be between {lo} and {hi} {unit}"}
+        staged, restart = dict(self.settings_set), []
+        for key, value in changes.items():
+            if value is None:
+                if staged.pop(key, None) is not None and specs[key][5]:
+                    restart.append(key)
+            elif staged.get(key) != value:
+                staged[key] = value
+                if specs[key][5]:
+                    restart.append(key)
+        longest = staged.get("max_ttl_days", 365)
+        normal = staged.get("default_ttl_days", 30)
+        if normal > longest:
+            return 400, {"error": f"default_ttl_days ({normal}) cannot be above max_ttl_days ({longest}): "
+                                  "change both in one call"}
+        self.settings_set = staged
+        return 200, {"settings": self._settings_view(), "restart_needed": restart}
+
     def _admin_tokens(self, method: str, parts: list[str], body: dict[str, Any]) -> tuple[int, Any]:
         if len(parts) == 2 and method == "GET":
             return 200, {"tokens": [{"id": j, **t, "last_used": t.get("last_used")}
@@ -759,9 +817,10 @@ class FakeRouter:
                     return 400, {"error": f"missing field '{need}'"}
             if body["identity"] not in self.identities:
                 return 400, {"error": f"unknown identity '{body['identity']}'"}
-            ttl = int(body.get("ttl", 30 * 86400))
-            if ttl > MAX_TTL:
-                return 400, {"error": f"ttl exceeds the maximum of {MAX_TTL // 86400} days"}
+            ttl = int(body["ttl"]) if "ttl" in body else min(self.setting("default_ttl_days"), self.setting("max_ttl_days")) * 86400
+            longest = self.setting("max_ttl_days") * 86400
+            if ttl > longest:
+                return 400, {"error": f"a token needs an expiry between 1 second and {longest // 86400} days"}
             if body.get("use", "mcp") not in ("mcp", "admin", "events", "notice"):
                 return 400, {"error": f"unknown use {body['use']!r}"}
             jti = uuid.uuid4().hex[:12]

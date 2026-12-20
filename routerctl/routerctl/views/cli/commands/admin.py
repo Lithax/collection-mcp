@@ -173,6 +173,40 @@ def admin_revocations(ctl: Controllers, a: argparse.Namespace, term: Terminal) -
     return ctl.admin.revocations()
 
 
+# -- settings (token and sign-in lifetimes) -----------------------------------------------------------------
+@COMMANDS.add(
+    "admin settings", "show the router's token and sign-in lifetimes",
+    description="The lifetimes an admin token may change: the longest and the default expiry of a token, and how long the\n"
+                "router's own sign-in keeps an app connected. The table goes to standard output; what each means to\n"
+                "standard error.")
+def admin_settings(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
+    return ctl.admin.settings()
+
+
+def _setting_set_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("pairs", nargs="+", metavar="KEY=VALUE",
+                   help="a number in the setting's own unit, a duration such as 90d or 6h, or 'default' to reset it")
+
+
+@COMMANDS.add(
+    "admin setting set", "change one or more settings (all or nothing)", configure=_setting_set_args,
+    description="Change settings on the router. max_ttl_days and default_ttl_days apply at once; the three oauth_*\n"
+                "settings are read when the router starts, so it must be restarted for them. Tokens that already exist\n"
+                "keep their expiry. See the keys with: routerctl admin settings",
+    epilog="examples:\n"
+           "  routerctl admin setting set max_ttl_days=90d default_ttl_days=14d\n"
+           "  routerctl admin setting set oauth_access_ttl_seconds=6h oauth_grant_days=60d\n"
+           "  routerctl admin setting set oauth_access_ttl_seconds=default")
+def admin_setting_set(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
+    changes: dict[str, str] = {}
+    for item in a.pairs:
+        key, sep, value = item.partition("=")
+        if not (sep and key.strip() and value.strip()):
+            raise UsageError(f"not KEY=VALUE: {item!r}", hint="for example max_ttl_days=90d")
+        changes[key.strip()] = value.strip()
+    return ctl.admin.set_settings(changes)
+
+
 # -- servers and keys --------------------------------------------------------------------------------------
 @COMMANDS.add("admin servers", "list the servers as servers.json configures them")
 def admin_servers(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:

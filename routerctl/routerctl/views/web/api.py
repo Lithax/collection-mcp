@@ -23,7 +23,8 @@ ALLOWED: dict[str, frozenset[str]] = {
     "files": frozenset({"read", "write", "append", "edit", "ls", "tree", "find", "grep", "stat", "mkdir", "move",
                         "copy", "delete", "transfer"}),
     "admin": frozenset({"identities", "set_identity", "remove_identity", "set_connection", "profiles", "set_profile",
-                        "tokens", "issue_token", "revoke_token", "revocations", "servers", "manifest", "public_key"}),
+                        "tokens", "issue_token", "revoke_token", "revocations", "settings", "set_settings", "servers",
+                        "manifest", "public_key"}),
 }
 
 # Operations the server answers itself because they need state it keeps (the chat handle of each profile).

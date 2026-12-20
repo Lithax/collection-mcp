@@ -261,6 +261,25 @@ def _profiles(data: list[Any], term: Terminal, layout: str | None) -> None:
             term.say(line)
 
 
+def _setting_text(value: int | None, unit: str) -> str:
+    if value is None:
+        return "library default"
+    return f"{value}d" if unit == "days" else format_duration(value)
+
+
+def _settings(data: list[Any], term: Terminal, layout: str | None) -> None:
+    if not data:
+        term.note("the router has no editable settings")
+        return
+    rows = [(s.key, _setting_text(s.value, s.unit), "set" if s.explicit else "default",
+             f"{_setting_text(s.minimum, s.unit)} to {_setting_text(s.maximum, s.unit)}",
+             "needs a router restart" if s.restart else None) for s in data]
+    for line in table(("SETTING", "VALUE", "STATE", "RANGE", "NOTE"), rows):
+        term.say(line)
+    for s in data:
+        term.note(f"{s.key}: {s.about}")
+
+
 def _tokens(data: list[Any], term: Terminal, layout: str | None) -> None:
     if not data:
         term.note("no tokens")
@@ -287,6 +306,6 @@ _RENDERERS: dict[str, Renderer] = {
     "status": _status, "config": _config, "handle": _handle,
     "servers": _servers, "configured": _configured, "tools": _tools, "tool": _as_json, "skills": _text,
     "sandboxes": _sandboxes, "backends": _as_json, "exec": _exec, "check": _as_json, "text": _text,
-    "identities": _identities, "profiles": _profiles, "tokens": _tokens, "token": _token,
+    "identities": _identities, "profiles": _profiles, "settings": _settings, "tokens": _tokens, "token": _token,
     "revocations": _lines, "manifest": _as_json, "key": _key,
 }

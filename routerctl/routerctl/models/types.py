@@ -333,3 +333,35 @@ class Profile:
                    exposable=tuple(str(x) for x in _tuple(d.get("exposable"))),
                    alias={str(k): str(v) for k, v in alias.items()} if isinstance(alias, dict) else {},
                    auto_expose=d.get("auto_expose"), alias_expose=d.get("alias_expose"))
+
+
+@dataclass(frozen=True)
+class Setting:
+    """One router setting the admin API lets an admin token change (token and sign-in lifetimes).
+
+    `value` is what is in effect (None: the library's own default applies); `explicit` says it was set, not inherited.
+    `restart` means the router reads it once at start-up.
+    """
+
+    key: str
+    value: int | None = None
+    default: int | None = None
+    explicit: bool = False
+    unit: str = ""
+    minimum: int | None = None
+    maximum: int | None = None
+    restart: bool = False
+    about: str = ""
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "Setting":
+        if not isinstance(d, dict) or not d.get("key"):
+            raise RemoteError("the router returned a setting without a key")
+
+        def number(name: str) -> int | None:
+            v = d.get(name)
+            return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+        return cls(key=str(d["key"]), value=number("value"), default=number("default"), explicit=bool(d.get("explicit")),
+                   unit=str(d.get("unit") or ""), minimum=number("minimum"), maximum=number("maximum"),
+                   restart=bool(d.get("restart")), about=str(d.get("about") or ""))

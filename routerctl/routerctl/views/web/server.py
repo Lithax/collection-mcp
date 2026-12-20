@@ -23,7 +23,6 @@ import secrets
 import threading
 import time
 import traceback
-import webbrowser
 from dataclasses import replace
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +36,7 @@ from ...errors import CtlError, TransportError, UsageError
 from ...models.mcp_http import Elicit
 from ...settings import ConfigStore, Settings, resolve
 from .api import is_known, result_json, run_operation
+from .opener import open_browser as launch_browser, why_not
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_PORT = 8787
@@ -366,20 +366,41 @@ def make_server(store: ConfigStore, env: Mapping[str, str], flags: Mapping[str, 
                              hint="another program may use that port: try --port 0 for a free one") from None
 
 
+def announce(server: "WebServer", say: Callable[[str], None], *, host: str, open_browser: bool = True,
+             opener: Callable[[str], "str | None"] = launch_browser,
+             advice: Callable[[], str] = why_not) -> "threading.Thread | None":
+    """Say where the page is and, unless told not to, open it. Returns the thread that opens the browser.
+
+    The browser is opened off the main thread (an opener can take a moment) and what came of it is said when it is known."""
+    say(f"routerctl web is running at http://{host}:{server.port}/")
+    say("open this address in a browser (it carries this session's key, so keep it to yourself):")
+    say(f"  {server.url}")
+    say("leave this window open while you use the page; press Ctrl-C here to stop it.")
+    if not open_browser:
+        return None
+
+    def work() -> None:
+        try:
+            used = opener(server.url)
+        except Exception:  # an opener must never take the server down
+            used = None
+        say(f"opened it in your {used}." if used else advice())
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    return thread
+
+
 def serve(store: ConfigStore, env: Mapping[str, str], flags: Mapping[str, Any], *, host: str = "127.0.0.1",
           port: int = DEFAULT_PORT, allow_remote: bool = False, open_browser: bool = True,
           say: Callable[[str], None] = print, log: Log | None = None) -> int:
-    """Serve until Ctrl-C. Prints the address (with the session key) once."""
+    """Serve until Ctrl-C. Says the address (with the session key) once, and opens it unless told not to."""
     server = make_server(store, env, flags, host=host, port=port, allow_remote=allow_remote, log=log)
-    say(f"routerctl web is listening on http://{host}:{server.port}/")
-    say(f"open this address (it carries this session's key): {server.url}")
-    say("press Ctrl-C to stop")
-    if open_browser:
-        threading.Thread(target=lambda: webbrowser.open(server.url), daemon=True).start()
+    announce(server, say, host=host, open_browser=open_browser)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        say("stopped")
+        say("")  # the terminal shows ^C without ending its line
     finally:
         server.server_close()
     return 0
