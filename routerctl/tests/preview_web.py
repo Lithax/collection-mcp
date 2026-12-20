@@ -3,7 +3,8 @@
     python3 -B tests/preview_web.py [--port N] [--seconds N]
 
 Not a test (the name does not match test*.py). It prints `READY <address>` and keeps serving until the time is up or stdin
-is closed. The router behind it is the fake from tests/fakes.py with two saved profiles, so nothing real is touched.
+is closed. The router behind it is the fake from tests/fakes.py with three saved profiles (`local` with a user token, `admin` with an
+admin token, `other` with a token the router refuses), so nothing real is touched.
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         store = ConfigStore(folder / "config.json", env={})
         store.save_profile("local", url=url, token=FakeRouter().token, make_default=True)
         store.save_profile("other", url=url, token="mcpr_not_accepted")
+        store.save_profile("admin", url=url, token=fake.admin_token)
         env = {"ROUTERCTL_CONFIG": str(folder / "config.json"), "ROUTERCTL_TIMEOUT": "5"}
         server = make_server(store, env, {}, port=args.port, key=KEY)
         threading.Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True).start()

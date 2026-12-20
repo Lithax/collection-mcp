@@ -5,11 +5,13 @@ import Network from '@lucide/svelte/icons/network';
 import Box from '@lucide/svelte/icons/box';
 import Terminal from '@lucide/svelte/icons/terminal';
 import Folder from '@lucide/svelte/icons/folder';
+import ShieldCheck from '@lucide/svelte/icons/shield-check';
 import Connection from './Connection.svelte';
 import Router from './Router.svelte';
 import Sandboxes from './Sandboxes.svelte';
 import TerminalPage from './Terminal.svelte';
 import Files from './Files.svelte';
+import Admin from './Admin.svelte';
 
 export const pages = [
   { id: 'connection', label: 'Connection', icon: Plug, component: Connection },
@@ -17,4 +19,5 @@ export const pages = [
   { id: 'sandboxes', label: 'Sandboxes', icon: Box, component: Sandboxes },
   { id: 'terminal', label: 'Terminal', icon: Terminal, component: TerminalPage },
   { id: 'files', label: 'Files', icon: Folder, component: Files },
+  { id: 'admin', label: 'Admin', icon: ShieldCheck, component: Admin },
 ];

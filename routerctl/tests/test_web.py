@@ -315,6 +315,120 @@ class TestAdmin(WebCase):
         self.assertEqual(r["exit_code"], 3)
 
 
+class TestAdminPage(WebCase):
+    """The calls the Admin page makes, with the arguments its forms build."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.admin = self.start_web(ROUTERCTL_TOKEN=self.ADMIN)
+
+    def identity(self, name):
+        return next(i for i in self.call("admin.identities", web=self.admin)["data"] if i["name"] == name)
+
+    def connection(self, identity, name):
+        return next(c for c in self.identity(identity)["connections"] if c["name"] == name)
+
+    def test_the_lists_the_page_reads_have_the_fields_it_shows(self):
+        alice = self.identity("alice")
+        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "connections"})
+        self.assertEqual(set(alice["connections"][0]), {"name", "grants", "profile", "disabled"})
+        profile = self.call("admin.profiles", web=self.admin)["data"][0]
+        self.assertEqual(set(profile), {"name", "expose", "exposable", "alias", "auto_expose", "alias_expose"})
+        server = self.call("admin.servers", web=self.admin)["data"][0]
+        self.assertEqual(set(server), {"name", "transport", "description", "disabled", "notices", "skills"})
+        key = self.call("admin.public_key", web=self.admin)
+        self.assertEqual(key["kind"], "key")
+        self.assertIn("BEGIN PUBLIC KEY", key["data"])
+        self.assertEqual(self.call("admin.revocations", web=self.admin)["data"], [])
+
+    def test_a_token_form_sends_seconds_grants_and_use_and_the_secret_is_only_in_the_answer(self):
+        issued = self.call("admin.issue_token", {"identity": "alice", "connection": "ci", "use": "admin",
+                                                 "label": "", "ttl_seconds": 2592000, "grants": ["sandbox.*", "files.read"]},
+                           web=self.admin)
+        self.assertTrue(issued["ok"], issued)
+        record = issued["data"]["record"]
+        self.assertEqual((record["use"], record["state"], record["grants"]), ("admin", "active", ["sandbox.*", "files.read"]))
+        self.assertTrue(30 * 86400 - 60 < record["expires"] - int(time.time()) <= 30 * 86400)
+        self.assertTrue(any("only time" in n for n in issued["notes"]))
+        self.assertTrue(any("admin token" in n for n in issued["notes"]))
+        self.assertNotIn(issued["data"]["token"], json.dumps(self.call("admin.tokens", web=self.admin)))
+
+    def test_a_token_for_an_identity_the_router_does_not_know_is_a_failed_result(self):
+        r = self.call("admin.issue_token", {"identity": "nobody", "connection": "x", "use": "mcp", "label": ""}, web=self.admin)
+        self.assertEqual((r["ok"], r["exit_code"]), (False, 1))
+        self.assertIn("nobody", r["message"])
+
+    def test_a_connection_form_without_grants_leaves_them_and_allow_nothing_sends_an_empty_list(self):
+        saved = self.call("admin.set_connection", {"identity": "alice", "name": "phone", "profile": "lean",
+                                                   "disabled": False, "grants": ["sandbox.*"]}, web=self.admin)
+        self.assertTrue(saved["ok"], saved)
+        self.assertEqual(self.connection("alice", "phone")["profile"], "lean")
+        # the form with the grants field left empty sends no grants at all, and an empty profile removes the profile
+        again = self.call("admin.set_connection", {"identity": "alice", "name": "phone", "profile": "", "disabled": True},
+                          web=self.admin)
+        self.assertTrue(again["ok"], again)
+        phone = self.connection("alice", "phone")
+        self.assertEqual(phone["grants"], ["sandbox.*"])
+        self.assertTrue(phone["disabled"])
+        self.assertFalse(phone["profile"])
+        self.call("admin.set_connection", {"identity": "alice", "name": "phone", "profile": "", "disabled": False,
+                                           "grants": []}, web=self.admin)
+        self.assertEqual(self.connection("alice", "phone")["grants"], [])
+
+    def test_a_connection_with_an_unknown_profile_is_refused_in_words(self):
+        r = self.call("admin.set_connection", {"identity": "alice", "name": "tablet", "profile": "missing", "disabled": False},
+                      web=self.admin)
+        self.assertFalse(r["ok"])
+        self.assertIn("missing", r["message"])
+
+    def test_the_identity_form_sends_what_it_shows_and_the_toggle_only_the_flag(self):
+        self.call("admin.set_identity", {"name": "carol", "grants": ["files.read"], "accounts": ["github:9"],
+                                         "disabled": False}, web=self.admin)
+        self.call("admin.set_identity", {"name": "carol", "disabled": True}, web=self.admin)  # the Disable button
+        carol = self.identity("carol")
+        self.assertEqual((carol["grants"], carol["accounts"], carol["disabled"]), (["files.read"], ["github:9"], True))
+        self.call("admin.set_identity", {"name": "carol", "grants": [], "accounts": [], "disabled": False}, web=self.admin)
+        carol = self.identity("carol")
+        self.assertEqual((carol["grants"], carol["accounts"], carol["disabled"]), ([], [], False))
+
+    def test_an_identity_is_removed_by_name(self):
+        self.call("admin.set_identity", {"name": "dave", "grants": [], "accounts": [], "disabled": False}, web=self.admin)
+        gone = self.call("admin.remove_identity", {"name": "dave"}, web=self.admin)
+        self.assertTrue(gone["ok"], gone)
+        names = [i["name"] for i in self.call("admin.identities", web=self.admin)["data"]]
+        self.assertNotIn("dave", names)
+        self.assertFalse(self.call("admin.remove_identity", {"name": "dave"}, web=self.admin)["ok"])
+
+    def test_a_profile_form_saves_lists_aliases_and_flags_and_a_flag_left_out_stays(self):
+        saved = self.call("admin.set_profile", {"name": "work", "expose": ["files.*"], "exposable": [],
+                                                "alias": {"run": "sandbox.run_command"}, "auto_expose": True}, web=self.admin)
+        self.assertTrue(saved["ok"], saved)
+        work = next(p for p in self.call("admin.profiles", web=self.admin)["data"] if p["name"] == "work")
+        self.assertEqual((work["expose"], work["exposable"], work["alias"]), (["files.*"], [], {"run": "sandbox.run_command"}))
+        self.assertEqual((work["auto_expose"], work["alias_expose"]), (True, None))
+        self.call("admin.set_profile", {"name": "work", "expose": [], "exposable": [], "alias": {}}, web=self.admin)
+        work = next(p for p in self.call("admin.profiles", web=self.admin)["data"] if p["name"] == "work")
+        self.assertEqual((work["expose"], work["alias"], work["auto_expose"]), ([], {}, True))
+        clash = self.call("admin.set_profile", {"name": "bad", "alias": {"call": "x.y"}}, web=self.admin)
+        self.assertFalse(clash["ok"])
+        self.assertIn("collides", clash["message"])
+
+    def test_a_manifest_is_data_and_a_server_without_one_says_so_in_words(self):
+        with_one = self.call("admin.manifest", {"server": "sandbox"}, web=self.admin)
+        self.assertEqual((with_one["ok"], with_one["data"]), (True, {"name": "sandbox"}))
+        without = self.call("admin.manifest", {"server": "files"}, web=self.admin)
+        self.assertEqual((without["ok"], without["data"]), (True, None))
+        self.assertIn("no manifest", without["message"])
+        unknown = self.call("admin.manifest", {"server": "nope"}, web=self.admin)
+        self.assertFalse(unknown["ok"])
+
+    def test_a_token_that_is_not_an_admin_token_gets_the_answer_the_gate_explains(self):
+        for op in ("admin.identities", "admin.profiles"):
+            r = self.call(op)
+            self.assertEqual((r["ok"], r["exit_code"]), (False, 3), op)
+            self.assertTrue(r["message"])
+
+
 class TestChatHandle(WebCase):
     def test_a_handle_is_kept_for_the_profile_and_can_be_forgotten(self):
         before = self.call("sandboxes.set_defaults", {"sandbox": "work"})

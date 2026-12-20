@@ -5,7 +5,10 @@ It starts router/router.py on a loopback port with its own servers.json (the dem
 command line, then drives `python -m routerctl --json ...` as a subprocess and checks what comes back. The unit tests
 run against a fake router; this is what tells you the fake still matches the real one.
 
-Not covered: the sandbox commands (a throwaway router has no sandbox server behind it).
+It also starts `routerctl web` against that router and drives the operations of the Admin page over HTTP (port 18778,
+SMOKE_WEB_PORT changes it).
+
+Not covered: the sandbox commands and the Files and Terminal pages (a throwaway router has no sandbox server behind it).
 
 Run it from routerctl/ with an interpreter that has the router's requirements (fastmcp):
 
@@ -23,12 +26,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # routerctl/
 ROUTER_DIR = Path(os.environ.get("ROUTER_DIR") or ROOT.parent / "router")
 PORT = int(os.environ.get("SMOKE_PORT", "18777"))
+WEB_PORT = int(os.environ.get("SMOKE_WEB_PORT", str(PORT + 1)))
 BASE = f"http://127.0.0.1:{PORT}"
 TOKEN_RE = re.compile(r"mcpr_[A-Za-z0-9_.\-]+")
 
@@ -270,6 +275,98 @@ def run(mcp: str, admin: str) -> None:
     check("...it is not called an admin token", "admin token" not in str(doc.get("message")), str(doc.get("message"))[:160])
     expect("the saved admin profile runs admin commands", ctl("--profile", "adm", "admin", "identities"), kind="identities")
     expect("the saved mcp profile runs the router's tools", ctl("--profile", "tools", "status"), kind="status")
+    web_view()
+
+
+def web_view() -> None:
+    """`routerctl web` against the real router: the page is served, and the operations of the Admin page work."""
+    print("web view (routerctl web, profile adm = the admin token saved above, profile tools = the mcp token)")
+    env = clean_env() | {"ROUTERCTL_CONFIG": str(tmp / "ctl.json")}
+    proc = subprocess.Popen([sys.executable, "-B", "-m", "routerctl", "--profile", "adm", "web", "--no-open", "--port",
+                             str(WEB_PORT)], cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        key = None
+        while key is None:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            found = re.search(r"[?&]key=([A-Za-z0-9_\-]+)", line)
+            key = found.group(1) if found else None
+        check("the web server starts and prints its address", key is not None)
+        if key is None:
+            return
+
+        def fetch(method: str, path: str, body: dict | None = None, cookie: bool = True) -> tuple[int, bytes]:
+            headers = {"Cookie": f"routerctl_key={key}"} if cookie else {}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"http://127.0.0.1:{WEB_PORT}{path}", method=method, headers=headers,
+                                         data=json.dumps(body).encode() if body is not None else None)
+            try:
+                with urllib.request.urlopen(req, timeout=60) as res:
+                    return res.status, res.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+
+        def op(name: str, args: dict | None = None, profile: str | None = None) -> dict:
+            body: dict = {"op": name, "args": args or {}}
+            if profile:
+                body["profile"] = profile
+            status, data = fetch("POST", "/api/call", body)
+            return json.loads(data) if status == 200 else {"ok": False, "message": f"HTTP {status}"}
+
+        status, page = fetch("GET", "/")
+        asset = re.search(rb'/assets/[^"\']+\.js', page)
+        check("the page is served and names its script", status == 200 and asset is not None, f"HTTP {status}")
+        if asset:
+            check("the script is served", fetch("GET", asset.group(0).decode())[0] == 200)
+        check("without the key the page is refused (401)", fetch("GET", "/", cookie=False)[0] == 401)
+
+        ids = op("admin.identities")
+        check("admin.identities lists the identity", ids.get("ok") is True and "smoke" in names(ids.get("data")), str(ids)[:200])
+        issued = op("admin.issue_token", {"identity": "smoke", "connection": "web", "ttl_seconds": 3600, "label": "web"})
+        secret = str((issued.get("data") or {}).get("token") or "")
+        record = (issued.get("data") or {}).get("record") or {}
+        check("a token issued in the page is shown once, with its record", issued.get("ok") is True and secret.startswith("mcpr_")
+              and record.get("state") == "active", TOKEN_RE.sub("mcpr_***", str(issued))[:200])
+        expect("...and it works on the router", ctl("status", token=secret), kind="status")
+        listed = op("admin.tokens")
+        check("the token list never contains the secret", secret not in json.dumps(listed))
+        tid = record.get("id")
+        check("the list carries the new token", tid in [t.get("id") for t in listed.get("data") or []], str(tid))
+        check("revoking it works", op("admin.revoke_token", {"token_id": tid}).get("ok") is True)
+        states = {t.get("id"): t.get("state") for t in op("admin.tokens").get("data") or []}
+        check("...the list shows it revoked", states.get(tid) == "revoked", str(states.get(tid)))
+        check("...the revoked ids include it", tid in json.dumps(op("admin.revocations")))
+        check("...and the router refuses it", ctl("status", token=secret)[0] != 0)
+
+        by_key = {s["key"]: s for s in op("admin.settings").get("data") or []}
+        check("the lifetimes are listed with the restart flag", by_key.get("max_ttl_days", {}).get("value") == 365
+              and by_key.get("oauth_grant_days", {}).get("restart") is True, str(by_key.get("max_ttl_days")))
+        saved = op("admin.set_settings", {"changes": {"default_ttl_days": "14d"}})
+        check("a lifetime is saved from a duration", saved.get("ok") is True, str(saved)[:200])
+        by_key = {s["key"]: s for s in op("admin.settings").get("data") or []}
+        check("...and reads back as 14 days", by_key.get("default_ttl_days", {}).get("value") == 14)
+        op("admin.set_settings", {"changes": {"default_ttl_days": "default"}})
+        by_key = {s["key"]: s for s in op("admin.settings").get("data") or []}
+        check("...and 'default' puts it back to 30", by_key.get("default_ttl_days", {}).get("value") == 30)
+        refused = op("admin.set_settings", {"changes": {"default_ttl_days": 9999}})
+        check("a value the router refuses comes back as an error with its reason", refused.get("ok") is False
+              and bool(refused.get("message")), str(refused)[:200])
+
+        check("the configured servers include demo", "demo" in json.dumps(op("admin.servers").get("data")))
+        check("a manifest answer is ok for a server that has none", op("admin.manifest", {"server": "demo"}).get("ok") is True)
+        key_doc = op("admin.public_key")
+        check("the public key is returned", key_doc.get("ok") is True and bool(key_doc.get("data")), str(key_doc)[:120])
+        gate = op("admin.tokens", profile="tools")
+        check("a profile with an mcp token is refused on the admin pages (the page explains it)", gate.get("ok") is False,
+              str(gate)[:200])
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 if __name__ == "__main__":

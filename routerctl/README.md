@@ -132,7 +132,14 @@ command says so. Tokens that already exist keep their expiry.
 
 `routerctl web` starts a small server and opens its page in a browser. The page is a view on the same controllers as the
 command line: the connection and its profiles, the router's servers and tools, sandboxes, a terminal, and files (browse,
-view and edit, search, copy between sandboxes). Administration is not in the page yet: use `routerctl admin`.
+view and edit, search, copy between sandboxes) and administration (Admin).
+
+The **Admin** page needs a profile whose token was issued with `--use admin`; with any other profile it says so and tells
+you how to save one (`routerctl login --name admin --admin`, then pick that profile in the menu at the top). It has five
+tabs: *Tokens* (issue, list, revoke), *People* (identities and their connections), *Profiles* (the router's tool
+profiles), *Lifetimes* (the five settings of `routerctl admin settings`, with a note on the ones that need a restart) and
+*Servers and keys* (the servers, a server's manifest, the public key, the revoked ids). A new token is shown once, in full,
+with a Copy button, and is gone from the page when you dismiss it. Removing an identity and revoking a token ask twice.
 
 ```
 routerctl web                                 # http://127.0.0.1:8787/, and opens the page
