@@ -78,10 +78,10 @@ command.
 |---|---|
 | Connection | `status`, `config`, `login`, `logout`, `use`, `handle open` |
 | Router | `servers`, `tools SERVER`, `tool SERVER TOOL`, `skills [NAME [FILE]]`, `restart SERVER`, `call TOOL [NAME=VALUE ...]` |
-| Sandboxes | `sandbox ls`, `show`, `create`, `start`, `stop`, `destroy`, `extend`, `backends`, `images`, `pull`, `rmi`, `defaults` |
+| Sandboxes | `sandbox ls`, `show`, `create`, `start`, `stop`, `destroy`, `extend`, `edit`, `backends`, `images`, `pull`, `rmi`, `defaults` |
 | Running commands | `exec`, `check`, `shell info`, `shell reset` |
 | Files | `file read`, `write`, `append`, `edit`, `ls`, `tree`, `find`, `grep`, `stat`, `mkdir`, `mv`, `cp`, `rm`, `transfer` |
-| Administration | `admin identities`, `identity set`, `identity rm`, `connection set`, `profiles`, `profile set`, `tokens`, `token issue`, `token revoke`, `revocations`, `settings`, `setting set`, `servers`, `manifest`, `public-key` |
+| Administration | `admin tree`, `admin identities`, `identity set`, `identity rm`, `connection set`, `profiles`, `profile set`, `tokens`, `token issue`, `token revoke`, `revocations`, `settings`, `setting set`, `servers`, `catalog`, `manifest`, `public-key` |
 
 `call` reaches any tool the router can reach. `NAME=text` arguments are text; `NAME:=JSON` gives numbers, booleans, lists
 and objects: `routerctl call run_command command='ls -la' timeout_seconds:=30`.
@@ -92,6 +92,18 @@ arrive as typed. Put `--` before the command so its own options are left alone:
 ```
 routerctl exec --cwd /workspace/app -- 'git status --short | head'
 routerctl exec --timeout 5m -- pytest -q
+```
+
+`sandbox edit` changes the limits of a sandbox that exists, inside the server's ceilings: `--cpus`, `--memory` (MiB),
+`--pids` and `--ttl` (a new lifetime counted from now; `none` removes the time limit if the server allows that). docker
+applies CPUs, memory and processes at once on a running sandbox and keeps them for the next start on a stopped one; qemu
+applies them at the next start; lxc cannot change them (only `--ttl`). The answer says, field by field, what happened.
+The disk, network, ports, folder mappings and image are fixed when a sandbox is created. It needs a sandbox server that
+has the `sandbox_update` tool, so a sandbox server that was started before that tool existed must be restarted.
+
+```
+routerctl sandbox edit work --memory 2048 --cpus 2
+routerctl sandbox edit work --ttl 8h
 ```
 
 ### Approvals
@@ -110,6 +122,17 @@ captured; the router keeps only a record:
 routerctl --profile admin admin token issue alice claude --ttl 30d --label laptop > alice.token
 routerctl --profile admin admin tokens --active
 routerctl --profile admin admin token revoke ID
+```
+
+`admin tree` shows the whole picture at once: every identity with its connections and, under each connection, the tokens
+issued for it. A connection that only signed in (the worker, the bridge or the sign-in named it, such as `claude` or
+`chatgpt`) is listed too, marked *not stored*, with when it was last seen. `admin catalog` lists every server with the
+tools it offers, with no grants applied, so you can choose grants, aliases and expose patterns from it; a server the
+router has not read yet shows no tools until you add `--load` (the router then starts a stopped server).
+
+```
+routerctl --profile admin admin tree
+routerctl --profile admin admin catalog sandbox --load
 ```
 
 ### Token and sign-in lifetimes
@@ -132,7 +155,10 @@ command says so. Tokens that already exist keep their expiry.
 
 `routerctl web` starts a small server and opens its page in a browser. The page is a view on the same controllers as the
 command line: the connection and its profiles, the router's servers and tools, sandboxes, a terminal, and files (browse,
-view and edit, search, copy between sandboxes) and administration (Admin).
+view and edit, search, copy between sandboxes) and administration (Admin). The Router page picks a skill, and the server
+and the tool of a call, from lists (a chosen tool shows what it needs and starts the arguments from that). Each sandbox
+has an Edit button for its CPUs, memory, processes and lifetime; the dialog says what the sandbox's backend can change
+at once.
 
 The **Admin** page needs a profile whose token was issued with `--use admin`; with any other profile it says so and tells
 you how to save one (`routerctl login --name admin --admin`, or paste the token into the Sign in form of the Connection page and tick *This is an admin token*; then pick that profile in the menu at the top). It has four
