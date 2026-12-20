@@ -78,3 +78,38 @@ export function crumbs(path) {
   }
   return out;
 }
+
+const GREP_LINE = /^(.+?):(\d+): ?(.*)$/;
+
+/**
+ * The text of a name search ("find") or a content search ("grep") as { hits, notes }. A name search answers with one absolute
+ * path per line (a folder ends with "/"); a content search with "path:line: text". Lines in square brackets ("[stopped: ...]",
+ * "[3 matches; scanned 9 files ...]", "[truncated at 100 results]") and "no matches" are not hits: the brackets are notes.
+ */
+export function parseHits(text, mode) {
+  const hits = [];
+  const notes = [];
+  for (const raw of String(text ?? '').split('\n')) {
+    const line = raw.trimEnd();
+    if (!line || line === 'no matches') continue;
+    if (line.startsWith('[')) {
+      notes.push(line);
+    } else if (mode === 'grep') {
+      const m = GREP_LINE.exec(raw);
+      if (m) hits.push({ path: m[1], line: Number(m[2]), text: m[3], dir: false });
+      else notes.push(line);
+    } else if (line.startsWith('/')) {
+      const dir = line.endsWith('/');
+      hits.push({ path: dir ? line.slice(0, -1) : line, dir });
+    } else {
+      notes.push(line);
+    }
+  }
+  return { hits, notes };
+}
+
+/** The server's UTC time ("2026-12-20 10:00:00Z") as local time; anything else comes back as it was. */
+export function localTime(text) {
+  const t = new Date(String(text ?? '').replace(' ', 'T'));
+  return Number.isNaN(t.getTime()) ? String(text ?? '') : t.toLocaleString();
+}

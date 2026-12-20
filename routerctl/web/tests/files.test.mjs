@@ -3,7 +3,7 @@
 // _read_window), so a change there that this page cannot read shows up here.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { crumbs, joinPath, parentPath, parseListing, splitTruncation } from '../src/lib/files.js';
+import { crumbs, joinPath, localTime, parentPath, parseHits, parseListing, splitTruncation } from '../src/lib/files.js';
 
 test('a plain listing: folders first, names without the trailing slash', () => {
   const got = parseListing('/workspace  (3 entries)\n[DIR]  empty/\n[DIR]  sub/\n[FILE] a.txt');
@@ -79,4 +79,34 @@ test('paths', () => {
   assert.equal(parentPath('/workspace/'), '/');
   assert.deepEqual(crumbs('/a/b'), [{ name: 'a', path: '/a' }, { name: 'b', path: '/a/b' }]);
   assert.deepEqual(crumbs('/'), []);
+});
+
+test('a name search: one path per line, folders end with a slash, a stop reason is a note', () => {
+  const got = parseHits('/workspace/src/app.py\n/workspace/src/pkg/\n[stopped: result limit (2) reached]', 'find');
+  assert.deepEqual(got.hits, [
+    { path: '/workspace/src/app.py', dir: false },
+    { path: '/workspace/src/pkg', dir: true },
+  ]);
+  assert.deepEqual(got.notes, ['[stopped: result limit (2) reached]']);
+  assert.deepEqual(parseHits('no matches', 'find'), { hits: [], notes: [] });
+});
+
+test('a content search: path, line number and the line; the summary and a time limit are notes', () => {
+  const got = parseHits(
+    '/workspace/a.py:2: print(1)\n/workspace/b: odd name.txt:10:   indented: with: colons\n' +
+      '[2 matches; scanned 4 files, skipped 1 binary / 0 large; stopped: match limit (2) reached]',
+    'grep',
+  );
+  assert.deepEqual(got.hits, [
+    { path: '/workspace/a.py', line: 2, text: 'print(1)', dir: false },
+    { path: '/workspace/b: odd name.txt', line: 10, text: '  indented: with: colons', dir: false },
+  ]);
+  assert.equal(got.notes.length, 1);
+  assert.deepEqual(parseHits('[0 matches; scanned 3 files, skipped 0 binary / 0 large]', 'grep').hits, []);
+});
+
+test('a time the server wrote in UTC reads as a local time, and an unreadable one is left alone', () => {
+  assert.match(localTime('2026-12-20 10:00:00Z'), /2026/);
+  assert.equal(localTime('yesterday'), 'yesterday');
+  assert.equal(localTime(''), '');
 });

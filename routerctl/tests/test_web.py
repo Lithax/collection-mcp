@@ -453,6 +453,28 @@ class TestFilesPage(WebCase):
         self.assertEqual((info["type"], info["size"]), ("file", 3))
         self.assertEqual(info["sha256"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
 
+    def test_text_is_replaced_once_or_everywhere_and_a_preview_changes_nothing(self):
+        self.call("files.write", {"path": "/workspace/e.txt", "content": "one\ntwo\ntwo\n"})
+        preview = self.call("files.edit", {"path": "/workspace/e.txt", "old": "one", "new": "1", "dry_run": True})
+        self.assertTrue(preview["data"].startswith("[dry run - nothing written]\n"), preview)
+        self.assertEqual(self.call("files.read", {"path": "/workspace/e.txt"})["data"], "one\ntwo\ntwo\n")
+        twice = self.call("files.edit", {"path": "/workspace/e.txt", "old": "two", "new": "2"})
+        self.assertEqual((twice["ok"], "matches 2 places" in twice["message"]), (False, True))
+        every = self.call("files.edit", {"path": "/workspace/e.txt", "old": "two", "new": "2", "replace_all": True})
+        self.assertTrue(every["ok"], every)
+        self.assertEqual(self.call("files.read", {"path": "/workspace/e.txt"})["data"], "one\n2\n2\n")
+        self.assertIn("not found", self.call("files.edit", {"path": "/workspace/e.txt", "old": "zzz", "new": "y"})["message"])
+        self.assertEqual(self.call("files.edit", {"path": "/workspace/e.txt", "old": "", "new": "x"})["exit_code"], 2)
+
+    def test_a_tree_is_drawn_with_the_servers_connectors(self):
+        self.call("files.write", {"path": "/workspace/t/a.py", "content": "x"})
+        self.call("files.write", {"path": "/workspace/t/sub/b.py", "content": "x"})
+        self.call("files.mkdir", {"path": "/workspace/t/empty"})
+        tree = self.call("files.tree", {"path": "/workspace/t"})["data"].splitlines()
+        self.assertEqual(tree, ["/workspace/t/", "|-- empty/", "|-- sub/", "|   `-- b.py", "`-- a.py"])
+        shallow = self.call("files.tree", {"path": "/workspace/t", "max_depth": 1})["data"].splitlines()
+        self.assertEqual(shallow, ["/workspace/t/", "|-- empty/", "|-- sub/", "`-- a.py"])
+
     def test_a_file_is_transferred_between_sandboxes_and_the_host_is_refused(self):
         self.call("files.write", {"path": "/workspace/t.txt", "content": "payload"})
         done = self.call("files.transfer", {"source_path": "/workspace/t.txt", "destination_path": "/workspace/t2.txt",

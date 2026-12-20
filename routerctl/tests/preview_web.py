@@ -27,9 +27,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--port", type=int, default=0, help="port to listen on (default: a free one)")
     parser.add_argument("--seconds", type=float, default=300, help="stop after this long (default: 300)")
+    parser.add_argument("--read-budget", type=int, default=None,
+                        help="cut every file read at this many bytes, as the real server does for a long file")
     args = parser.parse_args(argv)
 
     fake = FakeRouter()
+    fake.read_budget = args.read_budget
     url = fake.start()
     folder = Path(tempfile.mkdtemp(prefix="routerctl-preview-"))
     try:

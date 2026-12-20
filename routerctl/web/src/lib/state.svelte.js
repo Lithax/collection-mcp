@@ -3,7 +3,7 @@ import { answer, approvals, call, info } from './api.js';
 
 export const app = $state({
   profile: '', // '' = the profile the server resolves by itself (the saved default)
-  sandbox: '', // the sandbox the Terminal (and later the Files page) act in; '' = the server's default sandbox
+  sandbox: '', // the sandbox the Terminal and the Files page act in; '' = the server's default sandbox
   profiles: [], // names of the saved profiles
   defaultProfile: '',
   version: '',
@@ -20,6 +20,9 @@ export async function run(op, args = {}) {
     app.busy -= 1;
   }
 }
+
+/** `{ sandbox }` for the sandbox chosen on the page, or nothing when the default one is meant (the server then picks it). */
+export const sandboxArg = () => (app.sandbox ? { sandbox: app.sandbox } : {});
 
 /** Read the saved profiles (and which one is the default) from the config the server holds. */
 export async function loadProfiles() {

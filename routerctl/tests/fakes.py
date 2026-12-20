@@ -408,7 +408,7 @@ class FakeRouter:
                 return text("TIMED OUT after 1s; the command was killed")
             return text(f"exit code: 0  (0.01s)\n--- stdout ---\nran: {cmd}")
         if tool in ("write_file", "append_file", "read_file", "list_directory", "delete_path", "file_info", "create_directory",
-                    "move_path", "copy_path", "search_files", "grep", "transfer_files"):
+                    "move_path", "copy_path", "search_files", "grep", "transfer_files", "edit_file", "directory_tree"):
             return self._file_tool(tool, a, box)
         return self._error(f"unknown or denied tool '{tool}'")
 
@@ -514,6 +514,57 @@ class FakeRouter:
                     line += ("  " + self._size(size)) if size is not None else ""
                     line += "  " + self.MTIME
                 lines.append(line)
+            return text("\n".join(lines))
+        if tool == "edit_file":
+            import difflib
+            key = self._file_key(box, path)
+            if key is None:
+                return err(f"{path} is a directory" if self._is_dir(box, path) else f"no such file: {path}")
+            before = after = self.files[key]
+            for i, ed in enumerate(a.get("edits") or [], 1):
+                old, new = str(ed.get("old_text", "")), str(ed.get("new_text", ""))
+                if not old:
+                    return err(f"edit {i}: old_text must not be empty")
+                n = after.count(old)
+                if n == 0:
+                    return err(f"edit {i}: old_text not found")
+                if n > 1 and not ed.get("replace_all"):
+                    return err(f"edit {i}: old_text matches {n} places; add context or set replace_all")
+                after = after.replace(old, new) if ed.get("replace_all") else after.replace(old, new, 1)
+            if after == before:
+                return text("no changes (replacement text equals original)")
+            diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True), "before", "after", n=2))
+            if a.get("dry_run"):
+                return text("[dry run - nothing written]\n" + diff)
+            self.files[key] = after
+            return text(diff)
+        if tool == "directory_tree":
+            if not self._is_dir(box, path or "."):
+                return err("not a directory")
+            base = self._abs(path or ".")
+            depth = max(1, min(int(a.get("max_depth") or 3), 10))
+            lines = [base.rstrip("/") + "/"]
+
+            def children(folder: str) -> list[tuple[str, bool]]:
+                prefix = folder.rstrip("/") + "/"
+                found: dict[str, bool] = {}
+                for key in self._below(box, folder):
+                    head, _, rest = self._abs(key[1])[len(prefix):].partition("/")
+                    found[head] = found.get(head, False) or bool(rest)
+                for b, d in self.dirs:
+                    if b == box and d.startswith(prefix) and d[len(prefix):]:
+                        found[d[len(prefix):].split("/")[0]] = True
+                return sorted(found.items(), key=lambda kv: (not kv[1], kv[0].lower()))
+
+            def walk(folder: str, lead: str, level: int) -> None:
+                rows = children(folder)
+                for i, (name, is_dir) in enumerate(rows):
+                    last = i == len(rows) - 1
+                    lines.append(f"{lead}{'`-- ' if last else '|-- '}{name}{'/' if is_dir else ''}")
+                    if is_dir and level < depth:
+                        walk(folder.rstrip("/") + "/" + name, lead + ("    " if last else "|   "), level + 1)
+
+            walk(base, "", 1)
             return text("\n".join(lines))
         if tool == "file_info":
             key = self._file_key(box, path)
