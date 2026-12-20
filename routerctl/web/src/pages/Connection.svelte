@@ -100,6 +100,13 @@
           {#if s.token}<span class="mono">{s.token}</span> <span class="hint">from {s.token_source}</span>
           {:else}<span class="hint">none: sign in below</span>{/if}
         </dd>
+        {#if s.admin_only}
+          <dt class="hint pt-0.5">token use</dt>
+          <dd>
+            admin token: <span class="hint">it opens the Admin page. Router, Sandboxes, Terminal and Files need a profile with a
+            normal token.</span>
+          </dd>
+        {/if}
         {#if s.server}
           <dt class="hint pt-0.5">server</dt>
           <dd>

@@ -177,6 +177,13 @@ class TestConnection(RouterCase):
         self.assertEqual(r.code, 0, r.err)
         self.assertIn("may administer: yes", r.out)
 
+    def test_status_with_an_admin_only_token_is_not_called_unreachable(self):
+        r = self.run_cli("status", ROUTERCTL_TOKEN=self.ADMIN)
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("the admin API only", r.out)
+        self.assertIn("may administer: yes", r.out)
+        self.assertIn("sandboxes, files and tools need a profile with a normal token", r.err)  # a note goes to stderr
+
     def test_status_as_json(self):
         r = self.run_cli("status", "--json")
         doc = r.json()

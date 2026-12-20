@@ -83,6 +83,8 @@ def _status(data: dict[str, Any], term: Terminal, layout: str | None) -> None:
     answered = " ".join(str(x) for x in (server.get("name"), server.get("version")) if x) or None
     if answered and data.get("protocol"):
         answered += f" (MCP {data['protocol']})"
+    if data.get("admin_only"):
+        answered = "the admin API only (this is an admin token: no sandboxes or tools)"
     admin = {True: "yes", False: "no (this token cannot administer)", None: "unknown"}[data.get("admin")]
     rows = [("router", data["url"]), ("answered by", answered), ("profile", data["profile"]),
             ("token", _token_text(data)), ("handle", data["handle"]),

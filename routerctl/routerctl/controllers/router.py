@@ -22,13 +22,20 @@ class Router(Controller):
         data: dict[str, Any] = {
             "url": s.url, "profile": s.profile, "token": mask(s.token), "token_source": s.token_source,
             "sandbox_server": s.sandbox_server, "handle": s.handle,
-            "server": None, "protocol": None, "servers": None, "admin": None,
+            "server": None, "protocol": None, "servers": None, "admin": None, "admin_only": False,
         }
         try:
             info = self.ctx.router.connect()
             data["server"], data["protocol"] = info["server"], info["protocol"]
             data["servers"] = self.ctx.router.servers()
         except CtlError as e:
+            if isinstance(e, AuthError) and self._may_administer() is True:
+                # An admin token is a plain 401 on the MCP door, which looks like an expired one. When the admin door
+                # opens for it, say what it is instead of calling the router unreachable.
+                data["admin"], data["admin_only"] = True, True
+                return Result.success("status", data, notes=(
+                    "this is an admin token: the router takes it for administration only, so sandboxes, files and "
+                    "tools need a profile with a normal token",))
             return Result(ok=False, kind="status", data=data, message=str(e), hint=e.hint, exit_code=e.exit_code)
         data["admin"] = self._may_administer()
         return Result.success("status", data)

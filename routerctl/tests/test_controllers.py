@@ -104,7 +104,16 @@ class TestRouterController(ControllerCase):
         self.assertEqual(r.data["server"]["name"], "fake-router")
         self.assertEqual([s.name for s in r.data["servers"]], ["sandbox", "github"])
         self.assertIs(r.data["admin"], False)
+        self.assertIs(r.data["admin_only"], False)
         self.assertEqual(r.data["token"], "mcpr_... (9 chars)")
+
+    def test_status_with_an_admin_token_says_what_it_is_instead_of_unreachable(self):
+        r = self.admin().router.status()  # the MCP door answers an admin token with a plain 401
+        self.assertEqual((r.ok, r.kind, r.exit_code), (True, "status", 0))
+        self.assertIs(r.data["admin"], True)
+        self.assertIs(r.data["admin_only"], True)
+        self.assertIsNone(r.data["server"])
+        self.assertIn("admin token", r.notes[0])
 
     def test_status_keeps_what_is_known_when_the_router_is_down(self):
         r = self.controllers(url=f"http://127.0.0.1:{closed_port()}/mcp").router.status()
@@ -116,6 +125,7 @@ class TestRouterController(ControllerCase):
     def test_status_with_a_refused_token_is_an_auth_failure_with_a_hint(self):
         r = self.controllers(token="mcpr_wrong").router.status()
         self.assertEqual((r.ok, r.exit_code), (False, 3))
+        self.assertIs(r.data["admin_only"], False)  # neither door opens: still a refused token
         self.assertIn("routerctl login", r.hint)
 
     def test_open_handle_is_a_handle(self):

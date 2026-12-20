@@ -428,6 +428,11 @@ class TestAdminPage(WebCase):
             self.assertEqual((r["ok"], r["exit_code"]), (False, 3), op)
             self.assertTrue(r["message"])
 
+    def test_the_connection_page_knows_an_admin_profile_for_what_it_is(self):
+        r = self.call("router.status", web=self.admin)
+        self.assertEqual((r["ok"], r["data"]["admin"], r["data"]["admin_only"]), (True, True, True))
+        self.assertIsNone(r["data"]["server"])
+
 
 class TestChatHandle(WebCase):
     def test_a_handle_is_kept_for_the_profile_and_can_be_forgotten(self):
