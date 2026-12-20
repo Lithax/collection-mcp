@@ -1,14 +1,95 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 
 /* One type scale for the whole page: 12px for labels and hints, 14px for everything else, 16px and 20px for headings.
-   One control height (36px) and one corner radius for controls and one for panels. Light and dark follow the system. */
+   One control height (36px) and one corner radius for controls and one for panels. Light and dark follow the system.
+
+   Colors are shadcn-svelte tokens (background, card, primary, muted, ...). The components under lib/components/ui and the
+   shared classes below (.card, .btn, .input, ...) both read them, so a new look is a change to the variables here.
+   Dark mode is the system setting (a media query), not a class: the `dark:` utilities in the pages keep working. */
+
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.984 0.003 247.858); /* slate-50 */
+  --foreground: oklch(0.279 0.041 260.031); /* slate-800 */
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.208 0.042 265.755); /* slate-900 */
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.208 0.042 265.755);
+  --primary: oklch(0.511 0.262 276.966); /* indigo-600 */
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.968 0.007 247.896); /* slate-100 */
+  --secondary-foreground: oklch(0.208 0.042 265.755);
+  --muted: oklch(0.968 0.007 247.896);
+  --muted-foreground: oklch(0.554 0.046 257.417); /* slate-500 */
+  --accent: oklch(0.968 0.007 247.896);
+  --accent-foreground: oklch(0.208 0.042 265.755);
+  --destructive: oklch(0.577 0.245 27.325); /* red-600 */
+  --border: oklch(0.929 0.013 255.508); /* slate-200 */
+  --input: oklch(0.869 0.022 252.894); /* slate-300 */
+  --ring: oklch(0.585 0.233 277.117); /* indigo-500 */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: oklch(0.129 0.042 264.695); /* slate-950 */
+    --foreground: oklch(0.929 0.013 255.508); /* slate-200 */
+    --card: oklch(0.208 0.042 265.755); /* slate-900 */
+    --card-foreground: oklch(0.968 0.007 247.896);
+    --popover: oklch(0.208 0.042 265.755);
+    --popover-foreground: oklch(0.968 0.007 247.896);
+    --primary: oklch(0.511 0.262 276.966); /* indigo-600, white text stays readable */
+    --primary-foreground: oklch(1 0 0);
+    --secondary: oklch(0.279 0.041 260.031); /* slate-800 */
+    --secondary-foreground: oklch(0.968 0.007 247.896);
+    --muted: oklch(0.279 0.041 260.031);
+    --muted-foreground: oklch(0.704 0.04 256.788); /* slate-400 */
+    --accent: oklch(0.279 0.041 260.031);
+    --accent-foreground: oklch(0.968 0.007 247.896);
+    --destructive: oklch(0.704 0.191 22.216); /* red-400 */
+    --border: oklch(0.279 0.041 260.031); /* slate-800 */
+    --input: oklch(0.372 0.044 257.287); /* slate-700 */
+    --ring: oklch(0.673 0.182 276.935); /* indigo-400 */
+  }
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
 
 @layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
   html {
     color-scheme: light dark;
   }
   body {
-    @apply bg-slate-50 text-sm text-slate-800 antialiased dark:bg-slate-950 dark:text-slate-200;
+    @apply bg-background text-sm text-foreground antialiased;
   }
   code,
   pre,
@@ -22,7 +103,7 @@
 
 @layer components {
   .card {
-    @apply rounded-lg border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900;
+    @apply rounded-lg border bg-card p-4 text-card-foreground;
   }
   .h1 {
     @apply text-xl font-semibold tracking-tight;
@@ -31,31 +112,31 @@
     @apply text-base font-semibold;
   }
   .hint {
-    @apply text-xs text-slate-500 dark:text-slate-400;
+    @apply text-xs text-muted-foreground;
   }
   .label {
-    @apply mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400;
+    @apply mb-1 block text-xs font-medium text-muted-foreground;
   }
   .input {
-    @apply h-9 w-full rounded-md border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+    @apply h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30;
   }
   .textarea {
-    @apply w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100;
+    @apply w-full rounded-md border border-input bg-transparent px-3 py-2 font-mono text-xs outline-none transition-colors placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30;
   }
   .btn {
-    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md border border-slate-300 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800;
+    @apply inline-flex h-9 items-center justify-center gap-2 rounded-md border border-input bg-background px-3 text-sm font-medium outline-none transition-colors hover:bg-muted focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30 dark:hover:bg-input/50;
   }
   .btn-primary {
-    @apply border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500 dark:border-indigo-500 dark:bg-indigo-600 dark:text-white dark:hover:bg-indigo-500;
+    @apply border-transparent bg-primary text-primary-foreground hover:bg-primary/80 dark:bg-primary dark:hover:bg-primary/80;
   }
   .btn-danger {
-    @apply border-red-300 text-red-700 hover:bg-red-50 dark:border-red-900 dark:text-red-300 dark:hover:bg-red-950;
+    @apply border-destructive/40 bg-transparent text-destructive hover:bg-destructive/10 dark:bg-transparent dark:hover:bg-destructive/20;
   }
   .badge {
     @apply inline-flex items-center rounded-md px-2 py-0.5 text-xs font-medium;
   }
   .badge-neutral {
-    @apply bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300;
+    @apply bg-secondary text-secondary-foreground;
   }
   .badge-ok {
     @apply bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300;
@@ -67,22 +148,22 @@
     @apply bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300;
   }
   .list {
-    @apply divide-y divide-slate-200 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800;
+    @apply divide-y divide-border rounded-lg border;
   }
   .list-row {
     @apply flex flex-col gap-3 p-3 sm:flex-row sm:items-center sm:justify-between;
   }
   .table-wrap {
-    @apply overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800;
+    @apply overflow-x-auto rounded-lg border;
   }
   .tbl {
     @apply w-full text-left text-sm;
   }
   .tbl th {
-    @apply whitespace-nowrap border-b border-slate-200 bg-slate-50 px-3 py-2 text-xs font-medium text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400;
+    @apply whitespace-nowrap border-b bg-muted/50 px-3 py-2 text-xs font-medium text-muted-foreground;
   }
   .tbl td {
-    @apply border-b border-slate-100 px-3 py-2 align-top dark:border-slate-800/60;
+    @apply border-b border-border/60 px-3 py-2 align-top;
   }
   .tbl tr:last-child td {
     @apply border-b-0;
