@@ -1,0 +1,661 @@
+#!/usr/bin/env python3
+"""r: call the MCP router's tools from any shell, the way you would call native tools. Standard library only, Python 3.8+.
+
+`r help` is the cheat sheet. Design notes, setup and tests: rshim/README.md in the collection-mcp repo."""
+import base64
+import hashlib
+import http.client
+import json
+import os
+import re
+import select
+import socket
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+VERSION, PROTO = "1", "2025-06-18"
+HELP = """r: call MCP router tools like native tool calls
+  r servers | r describe SERVER [TOOL] [-v|--raw] | r skill [NAME [FILE]] | r open
+  r expose SERVER TOOL... | r hide SERVER [TOOL...] | r restart SERVER
+  r TOOL key=text key:=JSON key=- key=@file       r read_file path=src/a.py start_line:=1 max_lines:=200
+  r TOOL <<'EOF'                                   a JSON object on stdin is the arguments (key=value overrides)
+  r write_file path=a.py content=- <<'EOF'         key=- puts stdin, raw, into that key (no quoting, no temp file)
+  r batch <<'EOF'                                  one {"tool":..,"arguments":{..}} per line, run in parallel
+Tools are called by name (sandbox.edit_file when two servers share a name). Defaults, sandboxes, handles: r skill sandbox.
+key=1 is text; if the router wants a number, r retries once as a number. key:=JSON is exact. @@x is the text @x.
+Piped JSON that arrives late is missed: add a bare - (r TOOL - < file.json) to wait for it.
+Output is the tool's text, unchanged. Images and audio are saved under $MCP_MEDIA_DIR (/tmp/mcp-media) and replaced by
+  [image saved: PATH | mime | size | WxH]; open that file with whatever image viewer your harness has.
+Exit: 0 ok | 1 tool error ("[error from ..]" on stdout) | 2 router or usage error (stderr) | 3 network, auth, timeout.
+A timed-out call may still be running upstream: check before repeating it.
+Setup: export MCP_ROUTER_URL=https://host/mcp MCP_ROUTER_TOKEN=mcpr_..., or: r login URL <<<TOKEN (saved 0600).
+State (session, handle): ~/.cache/mcp-router/state.json. Start with: r skill router; r skill sandbox"""
+
+CFG = os.path.expanduser(os.environ.get("MCP_ROUTER_CONFIG_DIR") or "~/.config/mcp-router")
+STATE = os.path.expanduser(os.environ.get("MCP_ROUTER_STATE") or "~/.cache/mcp-router/state.json")
+MEDIA = os.environ.get("MCP_MEDIA_DIR") or "/tmp/mcp-media"
+try:
+    TIMEOUT = float(os.environ.get("MCP_ROUTER_TIMEOUT") or 75)  # seconds without an answer; a call with timeout_seconds adds 20
+except ValueError:
+    TIMEOUT = 75.0
+EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp", "audio/mpeg": "mp3",
+       "audio/wav": "wav", "audio/x-wav": "wav", "audio/ogg": "ogg", "audio/mp4": "m4a", "application/pdf": "pdf"}
+TYPE_ERR = re.compile(r"invalid arguments for [^:]+: (.+?) is not of type '(\w+)'")
+PY = {"integer": int, "number": (int, float), "boolean": bool, "array": list, "object": dict, "null": type(None)}
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=2):
+        super().__init__(msg)
+        self.code = code
+
+
+class Gone(Exception):
+    """The router no longer knows our MCP session (HTTP 404)."""
+
+
+def die(msg, code=2):
+    raise Fail(msg, code)
+
+
+def warn(msg):
+    sys.stderr.write("[r] %s\n" % msg)
+
+
+def emit(out="", err=""):
+    for text, f in ((out, sys.stdout), (err, sys.stderr)):
+        if text:
+            f.write(text if text.endswith("\n") else text + "\n")
+            f.flush()
+
+
+def private_write(path, data):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), 0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def read_first(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+# ---- transport -------------------------------------------------------------------------------------------------------
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):  # the token must never travel to another host
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def sse(resp):
+    """JSON messages of a server-sent-event body, as they arrive (keepalive comments are skipped)."""
+    buf, lines = bytearray(), []
+
+    def message():
+        try:
+            return [json.loads("\n".join(lines))]
+        except ValueError:
+            return []
+
+    while True:
+        chunk = resp.read1(65536)
+        if not chunk:
+            break
+        buf += chunk
+        while (i := buf.find(b"\n")) >= 0:
+            line = bytes(buf[:i]).rstrip(b"\r").decode("utf-8", "replace")
+            del buf[:i + 1]
+            if line.startswith("data:"):
+                lines.append(line[6:] if line[5:6] == " " else line[5:])
+            elif not line and lines:
+                yield from message()
+                lines = []
+    if lines:
+        yield from message()
+
+
+def http_fail(e, url):
+    if e.code in (401, 403):
+        return Fail("the router refused the token (HTTP %d): missing, expired or revoked?" % e.code, 3)
+    if 300 <= e.code < 400:
+        return Fail("%s redirects to %s (not followed, so the token stays here)" % (url, e.headers.get("Location", "?")), 3)
+    try:
+        body = e.read(200).decode("utf-8", "replace").strip()
+    except Exception:
+        body = ""
+    return Fail("HTTP %d from %s%s" % (e.code, url, ": " + body if body else ""), 3)
+
+
+class Client:
+    def __init__(self, url=None, tok=None):
+        self.url = url if url is not None else (os.environ.get("MCP_ROUTER_URL") or read_first(os.path.join(CFG, "url")))
+        if not self.url:
+            die("no router URL: export MCP_ROUTER_URL=https://host/mcp, or: r login URL <<<TOKEN")
+        self.tok = tok if tok is not None else (os.environ.get("MCP_ROUTER_TOKEN")
+                    or read_first(os.environ.get("MCP_ROUTER_TOKEN_FILE") or os.path.join(CFG, "token")))
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                self.st = json.load(f)
+        except (OSError, ValueError):
+            self.st = {}
+        if not isinstance(self.st, dict) or self.st.get("url") != self.url:
+            self.st = {"url": self.url}
+        self.n, self.lock = 0, threading.RLock()
+
+    def save(self):
+        try:
+            private_write(STATE, json.dumps(self.st).encode())
+        except OSError:
+            pass  # state is a convenience
+
+    def post(self, msg, t):
+        h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
+             "User-Agent": "mcp-r/" + VERSION}
+        if self.tok:
+            h["Authorization"] = "Bearer " + self.tok
+        if self.st.get("sid"):
+            h["Mcp-Session-Id"] = self.st["sid"]
+        if self.st.get("init"):
+            h["MCP-Protocol-Version"] = self.st.get("proto") or PROTO
+        try:
+            return OPENER.open(urllib.request.Request(self.url, json.dumps(msg).encode(), h, method="POST"), timeout=t)
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and self.st.get("sid"):
+                raise Gone()
+            raise http_fail(e, self.url)
+        except urllib.error.URLError as e:
+            raise Fail("cannot reach %s: %s" % (self.url, e.reason), 3)
+        except (OSError, http.client.HTTPException) as e:
+            raise self.lost(e, t)
+
+    @staticmethod
+    def lost(e, t):
+        if isinstance(e, socket.timeout) or "timed out" in str(e):
+            return Fail("no answer within %gs; the call may still be running upstream, check before repeating it" % t, 3)
+        return Fail("connection lost: %s" % e, 3)
+
+    def rpc(self, method, params, t):
+        with self.lock:
+            self.n += 1
+            rid = self.n
+        resp = self.post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, t)
+        try:
+            new_sid = resp.headers.get("Mcp-Session-Id")
+            if new_sid:
+                with self.lock:
+                    changed = self.st.get("sid") != new_sid and self.st.get("init")
+                    self.st["sid"] = new_sid
+                if changed:
+                    self.save()
+            if "text/event-stream" in (resp.headers.get("Content-Type") or ""):
+                msgs = sse(resp)
+            else:
+                body = json.loads(resp.read().decode("utf-8", "replace") or "null")
+                msgs = body if isinstance(body, list) else [body]
+            for m in msgs:
+                if not isinstance(m, dict):
+                    continue
+                if "method" in m and "id" in m:  # the server asks us something: we support nothing but ping
+                    self.answer(m)
+                elif m.get("id") == rid:
+                    if "error" in m:
+                        die("router error: %s" % ((m["error"] or {}).get("message") or m["error"]))
+                    return m.get("result") or {}
+            die("the router sent no answer", 3)
+        except (OSError, http.client.HTTPException) as e:
+            raise self.lost(e, t)
+        except ValueError:
+            die("the router's reply was not JSON", 3)
+        finally:
+            resp.close()
+
+    def answer(self, m):
+        reply = {"jsonrpc": "2.0", "id": m["id"]}
+        if m.get("method") == "ping":
+            reply["result"] = {}
+        else:
+            reply["error"] = {"code": -32601, "message": "r does not support %s" % m.get("method")}
+        self.post(reply, 10).close()
+
+    def ensure(self):
+        if self.st.get("init"):
+            return
+        self.st.pop("sid", None)
+        res = self.rpc("initialize", {"protocolVersion": PROTO, "capabilities": {},
+                                      "clientInfo": {"name": "r", "version": VERSION}}, 30)
+        self.st["proto"] = res.get("protocolVersion") or PROTO
+        self.st["init"] = True
+        self.post({"jsonrpc": "2.0", "method": "notifications/initialized"}, 30).close()
+        self.save()
+
+    def tool(self, name, args, t=TIMEOUT, again=True):
+        """tools/call; the one retry on a lost session is safe because the router never saw that request."""
+        self.ensure()
+        sid = self.st.get("sid")
+        try:
+            return self.rpc("tools/call", {"name": name, "arguments": args}, t)
+        except Gone:
+            if not again:
+                die("the router keeps dropping the session", 3)
+            with self.lock:
+                if self.st.get("sid") == sid:
+                    warn("session reset (the router forgot it)")
+                    self.st["init"] = False
+                    self.ensure()
+            return self.tool(name, args, t, False)
+
+    def handle(self):
+        if "handle" not in self.st:
+            try:
+                self.st["handle"] = data(self.tool("open", {})).get("handle") or ""
+            except Fail as e:
+                if e.code == 3:
+                    raise
+                self.st["handle"] = ""  # a router without handles: go on without
+            except (ValueError, AttributeError):
+                self.st["handle"] = ""
+            self.save()
+        return self.st["handle"]
+
+    def up(self, tool, args, raw=(), t=TIMEOUT, server=None):
+        """An upstream tool through the router's stateless call(). A call the router refuses before it runs is fixed
+        and sent again: a handle it forgot is reopened, a number we sent as text is sent as a number."""
+        reopened = False
+        for _ in range(6):
+            body = {"tool": tool, "arguments": args}
+            if server:
+                body["server"] = server
+            if self.handle():
+                body["handle"] = self.handle()
+            res = self.tool("call", body, t)
+            if not res.get("isError"):
+                return res
+            msg = text_of(res)
+            if "chat handle" in msg and body.get("handle") and not reopened:
+                reopened = True
+                self.st.pop("handle", None)
+                warn("handle reset (the router forgot it); set_defaults again if you had any")
+            elif not coerce(args, msg, raw):
+                return res
+        return res
+
+
+# ---- results ---------------------------------------------------------------------------------------------------------
+def text_of(res):
+    return "\n".join(str(b.get("text", "")) for b in res.get("content") or [] if b.get("type") == "text")
+
+
+def data(res):
+    s = res.get("structuredContent")
+    if isinstance(s, dict) and set(s) == {"result"}:
+        s = s["result"]
+    return s if s is not None else json.loads(text_of(res))
+
+
+def coerce(args, msg, raw):
+    """The router said `'1' is not of type 'integer'`: send the arguments typed as text as that type instead."""
+    m = TYPE_ERR.search(msg)
+    changed = False
+    for k in raw:
+        v = args.get(k)
+        if m and isinstance(v, str) and repr(v) == m.group(1) and m.group(2) in PY:
+            try:
+                new = json.loads(v)
+            except ValueError:
+                continue
+            if isinstance(new, PY[m.group(2)]) and not (isinstance(new, bool) and m.group(2) != "boolean"):
+                args[k], changed = new, True
+    return changed
+
+
+def dims(b):
+    try:
+        if b[:8] == b"\x89PNG\r\n\x1a\n":
+            return struct.unpack(">II", b[16:24])
+        if b[:6] in (b"GIF87a", b"GIF89a"):
+            return struct.unpack("<HH", b[6:10])
+        if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+            kind = b[12:16]
+            if kind == b"VP8X":
+                return 1 + int.from_bytes(b[24:27], "little"), 1 + int.from_bytes(b[27:30], "little")
+            if kind == b"VP8L":
+                v = int.from_bytes(b[21:25], "little")
+                return 1 + (v & 0x3FFF), 1 + ((v >> 14) & 0x3FFF)
+            if kind == b"VP8 ":
+                w, h = struct.unpack("<HH", b[26:30])
+                return w & 0x3FFF, h & 0x3FFF
+        if b[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(b):
+                if b[i] != 0xFF or b[i + 1] == 0xFF:
+                    i += 1
+                    continue
+                m = b[i + 1]
+                if m in (0x01, 0xD8) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                elif 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", b[i + 5:i + 9])
+                    return w, h
+                else:
+                    i += 2 + struct.unpack(">H", b[i + 2:i + 4])[0]
+    except (struct.error, IndexError):
+        pass
+    return None
+
+
+def media(b64, mime, kind):
+    """Save an image or audio block and return the one line that stands in for it. The name is a hash and the
+    extension comes from a fixed list: nothing the server sends ever decides a path."""
+    try:
+        raw = base64.b64decode(b64 or "")
+    except ValueError:
+        return "[%s: not decodable]" % kind
+    mime = (mime or "application/octet-stream").split(";")[0].strip().lower()
+    ext = EXT.get(mime, "bin")
+    if not re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", mime):
+        mime = "application/octet-stream"
+    path = os.path.join(MEDIA, hashlib.sha256(raw).hexdigest()[:10] + "." + ext)
+    try:
+        os.makedirs(MEDIA, 0o700, exist_ok=True)
+        for f in os.listdir(MEDIA):  # only our own names, a day old: MCP_MEDIA_DIR may hold other files too
+            p = os.path.join(MEDIA, f)
+            if re.fullmatch(r"[0-9a-f]{10}\.[a-z0-9]+", f) and os.path.isfile(p) and os.stat(p).st_mtime < time.time() - 86400:
+                os.unlink(p)
+        if not os.path.exists(path):
+            private_write(path, raw)
+    except OSError as e:
+        return "[%s: not saved: %s]" % (kind, e.strerror)
+    d = dims(raw)
+    return "[%s saved: %s | %s | %d KB%s]" % (kind, path, mime, max(1, -(-len(raw) // 1024)), " | %dx%d" % d if d else "")
+
+
+def render(res):
+    """(exit code, stdout, stderr) of a tools/call result: the tool's own text, nothing around it."""
+    parts = []
+    for b in res.get("content") or []:
+        kind = b.get("type")
+        if kind == "text":
+            parts.append(str(b.get("text", "")))
+        elif kind in ("image", "audio"):
+            parts.append(media(b.get("data"), b.get("mimeType"), kind))
+        elif kind == "resource":
+            r = b.get("resource") or {}
+            parts.append(r["text"] if "text" in r else media(r.get("blob"), r.get("mimeType"), "file"))
+        elif kind == "resource_link":
+            parts.append("[link: %s]" % b.get("uri"))
+    if not parts and res.get("structuredContent") is not None:
+        parts.append(json.dumps(res["structuredContent"], separators=(",", ":")))
+    out = "\n".join(parts)
+    if res.get("isError"):
+        return 2, "", "[router] " + out
+    return (1 if out.lstrip().startswith("[error from ") else 0), out, ""
+
+
+# ---- arguments -------------------------------------------------------------------------------------------------------
+def stdin_text(block):
+    f = sys.stdin
+    if f is None or f.isatty():
+        return None
+    if not block:  # nobody asked for stdin: only take what is already there, a harness may leave it open and empty
+        try:
+            if not select.select([f], [], [], 0.1)[0]:
+                return None
+        except (OSError, ValueError):
+            return None
+    return f.read()
+
+
+def parse(a):
+    """key=text, key:=JSON, key=- (stdin), key=@file, or a JSON object on stdin. Returns (arguments, keys typed as text)."""
+    args, raw, from_stdin, wait = {}, [], [], False
+    for x in a:
+        k, sep, v = x.partition("=")
+        if x == "-":
+            wait = True
+        elif not sep or not k:
+            die("argument %r: write key=text, key:=JSON, key=- or key=@file" % x[:40])
+        elif k.endswith(":"):
+            try:
+                args[k[:-1]] = json.loads(v)
+            except ValueError:
+                die("%s needs JSON after :=, got %r (a string is %s:='\"text\"')" % (k, v[:30], k[:-1]))
+        elif v == "-":
+            from_stdin.append(k)
+        elif v.startswith("@@"):
+            args[k] = v[1:]
+        elif v.startswith("@"):
+            try:
+                with open(v[1:], encoding="utf-8") as f:
+                    args[k] = f.read()
+            except (OSError, UnicodeDecodeError) as e:
+                die("%s: cannot read %s: %s" % (k, v[1:], getattr(e, "strerror", None) or "not text"))
+        else:
+            args[k] = v
+            raw.append(k)
+    if len(from_stdin) > 1:
+        die("only one key can take stdin (key=-)")
+    text = stdin_text(bool(from_stdin) or wait)
+    if from_stdin:
+        if text is None:
+            die("%s=- reads stdin: pipe or heredoc the text" % from_stdin[0])
+        args[from_stdin[0]] = text
+    elif text and text.strip():
+        try:
+            obj = json.loads(text)
+            assert isinstance(obj, dict)
+        except (ValueError, AssertionError):
+            die("stdin is not a JSON object; to send raw text put it in one key: key=-")
+        args = dict(obj, **args)
+    return args, raw
+
+
+def timeout_of(args):
+    try:
+        return max(10.0, min(930.0, float(args["timeout_seconds"]) + 20))  # router waits timeout_seconds + 10 (cap 900)
+    except (KeyError, TypeError, ValueError):
+        return TIMEOUT
+
+
+def job(c, tool, args, raw=(), server=None):
+    try:
+        return render(c.up(tool, args, raw, timeout_of(args), server=server))
+    except Fail as e:
+        return e.code, "", "[r] %s" % e
+
+
+# ---- schemas ---------------------------------------------------------------------------------------------------------
+def ty(s, defs, depth=0):
+    if not isinstance(s, dict) or depth > 4:
+        return "any"
+    if "$ref" in s:
+        return ty(defs.get(s["$ref"].split("/")[-1], {}), defs, depth + 1)
+    for key in ("anyOf", "oneOf"):
+        if key in s:
+            return "|".join(ty(x, defs, depth + 1) for x in s[key] if x.get("type") != "null") or "null"
+    if "enum" in s:
+        return "|".join(json.dumps(v) for v in s["enum"])
+    kind = s.get("type")
+    if kind == "array":
+        return "[%s]" % ty(s.get("items") or {}, defs, depth + 1)
+    if kind == "object" and s.get("properties"):
+        return "{%s}" % params(s, defs, depth + 1)
+    return {"string": "str", "integer": "int", "number": "num", "boolean": "bool", "object": "obj"}.get(kind, kind or "any")
+
+
+def params(schema, defs, depth=0):
+    req, out = set(schema.get("required") or []), []
+    for k, p in (schema.get("properties") or {}).items():
+        dflt = "=" + json.dumps(p["default"]) if k not in req and p.get("default") is not None else ""
+        out.append("%s%s: %s%s" % (k, "" if k in req else "?", ty(p, defs, depth), dflt))
+    return ", ".join(out)
+
+
+def describe_tool(server, d, verbose):
+    schema = d.get("inputSchema") or {}
+    lines = ["%s.%s(%s)" % (server, d.get("name", "?"), params(schema, schema.get("$defs") or {}))]
+    lines.append("  " + (d.get("description") or "").strip().replace("\n", "\n  "))
+    if verbose:
+        lines += ["  - %s: %s" % (k, p["description"]) for k, p in (schema.get("properties") or {}).items() if p.get("description")]
+    return "\n".join(lines)
+
+
+def first_sentence(text, n=100):
+    s = (text or "").strip().split(". ")[0].replace("\n", " ")
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+# ---- commands --------------------------------------------------------------------------------------------------------
+def direct(c, tool, args, show=None):
+    """A tool of the router itself (not an upstream one): its text as is, or `show` of its data when it fits."""
+    res = c.tool(tool, args)
+    code, out, err = render(res)
+    if not code and show:
+        try:
+            out = show(data(res))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass  # not the shape we know: print what the router said
+    emit(out, err)
+    return code
+
+
+def cmd_servers(c, a):
+    def show(rows):
+        lines = []
+        for s in rows:
+            state = "off" if s.get("disabled") else "up" if s.get("connected") else "idle"
+            lines.append("%s [%s] %s" % (s["name"], state, first_sentence(s.get("description"))))
+            if s.get("summary"):
+                lines.append("  " + s["summary"])
+        return "\n".join(lines)
+    return direct(c, "list_servers", {}, show)
+
+
+def cmd_describe(c, a):
+    flags = [x for x in a if x in ("--raw", "-v")]
+    a = [x for x in a if x not in flags]
+    if not 1 <= len(a) <= 2:
+        die("usage: r describe SERVER [TOOL] [-v | --raw]")
+
+    def show(d):
+        if "--raw" in flags:
+            return json.dumps(d, indent=1)
+        if "inputSchema" in d:
+            return describe_tool(a[0], d, "-v" in flags)
+        lines = ["  %s  %s" % (t["name"], first_sentence(t.get("description"), 80)) for t in d.get("advertised") or []]
+        if d.get("callable"):
+            lines.append("also callable:")
+            lines += ["  %s  %s" % (t["name"], first_sentence(t.get("description"), 80)) for t in d["callable"]]
+        if isinstance(d.get("aliases"), dict) and d["aliases"]:
+            lines.append("aliases:")
+            lines += ["  %s -> %s" % (k, v) for k, v in d["aliases"].items()]
+        return "\n".join(lines)
+    return direct(c, "describe", dict(server=a[0], **({"tool": a[1]} if len(a) > 1 else {})), show)
+
+
+def cmd_skill(c, a):
+    if len(a) > 2:
+        die("usage: r skill [NAME [FILE]]")
+    return direct(c, "read_skill", dict(zip(("name", "file"), a)))
+
+
+def cmd_open(c, a):
+    c.st.pop("handle", None)
+    h = c.handle()
+    emit(h, "" if h else "[r] this router hands out no handles")
+    return 0 if h else 2
+
+
+def cmd_expose(c, a):
+    if len(a) < 2:
+        die("usage: r expose SERVER TOOL...")
+    return direct(c, "expose", {"server": a[0], "tools": a[1:]})
+
+
+def cmd_hide(c, a):
+    if not a:
+        die("usage: r hide SERVER [TOOL...]")
+    return direct(c, "hide", dict(server=a[0], **({"tools": a[1:]} if a[1:] else {})))
+
+
+def cmd_restart(c, a):
+    if len(a) != 1:
+        die("usage: r restart SERVER")
+    return direct(c, "restart_server", {"server": a[0]})
+
+
+def cmd_batch(c, a):
+    jobs = []
+    for i, line in enumerate((stdin_text(True) or "").splitlines(), 1):
+        if line.strip():
+            try:
+                j = json.loads(line)
+                jobs.append((j["tool"], j.get("arguments") or {}, j.get("server")))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                die('batch line %d: want {"tool":"name","arguments":{...}} on one line' % i)
+    if not jobs:
+        die("batch: no jobs on stdin")
+    c.ensure()
+    c.handle()
+    with ThreadPoolExecutor(min(8, len(jobs))) as pool:
+        results = list(pool.map(lambda j: job(c, j[0], j[1], server=j[2]), jobs))
+    for i, ((tool, _, server), (code, out, err)) in enumerate(zip(jobs, results), 1):
+        emit("--- %d %s" % (i, "%s.%s" % (server, tool) if server else tool))
+        emit(out or err)
+    return max(code for code, _, _ in results)
+
+
+def cmd_login(a):
+    if len(a) != 1 or not a[0].startswith(("http://", "https://")):
+        die("usage: r login URL < token   (URL must be http(s)://...; token comes on stdin, never as an argument)")
+    url = a[0]
+    token = (stdin_text(True) or "").strip()
+    private_write(os.path.join(CFG, "url"), url.encode())
+    if token:
+        private_write(os.path.join(CFG, "token"), token.encode())
+    Client(url=url, tok=token or read_first(os.path.join(CFG, "token"))).ensure()
+    emit("ok" + ("" if token else " (no token saved)"))
+    return 0
+
+
+COMMANDS = {"servers": cmd_servers, "describe": cmd_describe, "skill": cmd_skill, "open": cmd_open, "expose": cmd_expose,
+            "hide": cmd_hide, "restart": cmd_restart, "batch": cmd_batch}
+ALIASES = {"list_servers": "servers", "read_skill": "skill", "restart_server": "restart"}
+
+
+def main(argv):
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        emit(HELP)
+        return 0
+    cmd, rest = ALIASES.get(argv[0], argv[0]), argv[1:]
+    try:
+        if cmd == "login":
+            return cmd_login(rest)
+        c = Client()
+        if cmd in COMMANDS:
+            return COMMANDS[cmd](c, rest)
+        args, raw = parse(rest)
+        code, out, err = job(c, cmd, args, raw)
+        emit(out, err)
+        return code
+    except Fail as e:
+        warn(e)
+        return e.code
+
+
+if __name__ == "__main__":
+    for _s in (sys.stdout, sys.stderr):
+        if hasattr(_s, "reconfigure"):
+            _s.reconfigure(encoding="utf-8", errors="replace")
+    sys.exit(main(sys.argv[1:]))
