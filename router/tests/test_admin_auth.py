@@ -21,14 +21,14 @@ import rauth  # noqa: E402
 import router_auth  # noqa: E402
 
 
-async def _call(app, method, path, body=None, headers=None):
+async def _call(app, method, path, body=None, headers=None, query=""):
     """One in-process ASGI request: no port and no live router involved."""
     payload = json.dumps(body).encode() if body is not None else b""
     hdrs = [(b"content-type", b"application/json")]
     hdrs += [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
-        "path": path, "raw_path": path.encode(), "query_string": b"", "headers": hdrs,
+        "path": path, "raw_path": path.encode(), "query_string": query.encode(), "headers": hdrs,
         "client": ("172.17.0.2", 4242), "server": ("172.17.0.1", 10443), "scheme": "http",
     }
     sent = False

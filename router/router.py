@@ -772,6 +772,35 @@ async def _refresh_visible_catalogs(who: rauth.Principal) -> None:
                 log(f"catalog '{name}': {e!r}")
 
 
+async def _admin_catalog(load: bool) -> dict[str, Any]:
+    """Every configured server with the tools it offers, for the admin API's pickers.
+
+    No grants apply: an admin token sees everything. Servers whose tools were not read yet come back with
+    `loaded: false` and no tools; with `load` the router reads them now (it starts a stopped server, exactly as the
+    first `describe` by any caller would). A server that fails to answer keeps `error` instead of tools.
+    """
+    out: dict[str, Any] = {}
+    for name, cfg in sorted(load_config().items()):
+        item: dict[str, Any] = {
+            "description": cfg.get("description", ""),
+            "disabled": bool(cfg.get("disabled")),
+            "loaded": name in _catalog,
+            "tools": [],
+            "error": None,
+        }
+        if load and not item["disabled"] and not item["loaded"]:
+            try:
+                await _tools_for_server(name)
+                item["loaded"] = True
+            except Exception as e:  # noqa: BLE001
+                item["error"] = str(e)[:200] or e.__class__.__name__
+        for t in _catalog.get(name, []):
+            line = (getattr(t, "description", None) or "").strip().split("\n", 1)[0]
+            item["tools"].append({"name": t.name, "description": line[:160]})
+        out[name] = item
+    return out
+
+
 class ForwardedTool(Tool):
     """An upstream tool registered on the router with the upstream's own schema."""
 
@@ -1811,6 +1840,7 @@ def build_http_app():
             load_config_fn=load_config,
             event_log=EVENT_LOG,
             webhooks=WEBHOOKS,
+            catalog_fn=_admin_catalog,
         ),
     ]
     app.router.routes.extend(extra_routes)

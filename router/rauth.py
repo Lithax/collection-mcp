@@ -229,6 +229,7 @@ class AuthStore:
         self.root = Path(root) if root else default_dir()
         self._cache: tuple[tuple[int, int, int], dict[str, Any]] | None = None
         self._used: dict[str, float] = {}
+        self._seen: dict[str, float] = {}
 
     # -- reading and writing ------------------------------------------------
     @property
@@ -560,6 +561,61 @@ class AuthStore:
         except OSError:
             pass  # bookkeeping must never fail a request
 
+    # -- connections that were seen ------------------------------------------
+    # A connection is not a record somebody has to create: any name of a known identity is accepted (the worker, the
+    # bridge and the OAuth sign-in all invent one, e.g. owner/claude). auth.json only lists the ones given settings, so
+    # the admin could not see the rest. The store therefore remembers each one it authenticates, like token last use.
+    def _read_seen(self) -> dict[str, dict[str, int]]:
+        try:
+            raw = json.loads((self.root / "seen.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return {k: v for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+    def _note_seen(self, identity: str, connection: str) -> None:
+        """Remember that this connection signed in, written at most once a minute per connection."""
+        key = f"{identity}/{connection}"
+        now = time.time()
+        if now - self._seen.get(key, 0) < 60:
+            return
+        self._seen[key] = now
+        try:
+            with self._locked():
+                seen = self._read_seen()
+                entry = seen.get(key) or {"first": int(now)}
+                entry["last"] = int(now)
+                seen[key] = entry
+                _write_private(self.root / "seen.json", json.dumps(seen).encode())
+        except OSError:
+            pass  # bookkeeping must never fail a request
+
+    def connections(self) -> dict[str, dict[str, dict[str, Any]]]:
+        """Every connection of every identity, those with settings and those only seen, for the admin API.
+
+        `stored` says whether auth.json has an entry; a connection that is not stored simply has the identity's
+        grants and no profile. `first_seen` / `last_seen` are epoch seconds or None.
+        """
+        seen = self._read_seen()
+        out: dict[str, dict[str, dict[str, Any]]] = {}
+        for ident, item in self.data()["identities"].items():
+            conns: dict[str, dict[str, Any]] = {}
+            for name, c in (item.get("connections") or {}).items():
+                conns[name] = {
+                    "stored": True,
+                    "grants": c.get("grants"),
+                    "profile": c.get("profile"),
+                    "disabled": bool(c.get("disabled")),
+                }
+            for key in seen:
+                who, _, name = key.partition("/")
+                if who == ident and name:
+                    conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False})
+            for name, c in conns.items():
+                s = seen.get(f"{ident}/{name}") or {}
+                c["first_seen"], c["last_seen"] = s.get("first"), s.get("last")
+            out[ident] = dict(sorted(conns.items()))
+        return out
+
     # -- who is this --------------------------------------------------------
     def principal(
         self, identity: str, connection: str, token_grants: list[str] | None = None, token_id: str | None = None
@@ -577,6 +633,7 @@ class AuthStore:
             layers.append(tuple(conn["grants"]))
         if token_grants is not None:
             layers.append(tuple(token_grants))
+        self._note_seen(identity, connection)
         return Principal(identity, connection, tuple(layers), profile=conn.get("profile"), token_id=token_id)
 
     def authenticate(self, token: str, use: str = "mcp") -> Principal | None:

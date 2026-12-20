@@ -20,7 +20,7 @@ import re
 import secrets
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
 import httpx2
@@ -535,6 +535,7 @@ def make_admin_routes(
     event_log: Any | None = None,
     webhooks: Any | None = None,
     on_policy_change: Callable[[], Any] | None = None,
+    catalog_fn: Callable[[bool], Awaitable[dict[str, Any]]] | None = None,
 ) -> list[Route]:
     """Build Starlette routes for `/.well-known/router-public-key` and `/admin/*`."""
 
@@ -764,6 +765,25 @@ def make_admin_routes(
             }
         return JSONResponse({"servers": out})
 
+    async def list_connections(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        return JSONResponse({"connections": store.connections()})
+
+    async def get_catalog(request: Request) -> JSONResponse:
+        """Every configured server with the tools it offers, for pickers (grants, aliases, expose lists)."""
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if catalog_fn is None:
+            return JSONResponse({"error": "this router has no tool catalog"}, status_code=404)
+        refresh = request.query_params.get("load", "").lower() in ("1", "true", "yes")
+        try:
+            return JSONResponse({"servers": await catalog_fn(refresh)})
+        except Exception as e:  # noqa: BLE001
+            return JSONResponse({"error": f"catalog failed: {e}"}, status_code=502)
+
     async def server_manifest(request: Request) -> JSONResponse:
         auth = _require_admin(request, "read")
         if isinstance(auth, JSONResponse):
@@ -792,6 +812,8 @@ def make_admin_routes(
         Route("/admin/identities/{name}", put_identity, methods=["PUT"]),
         Route("/admin/identities/{name}", delete_identity, methods=["DELETE"]),
         Route("/admin/identities/{identity}/connections/{name}", put_connection, methods=["PUT"]),
+        Route("/admin/connections", list_connections, methods=["GET"]),
+        Route("/admin/catalog", get_catalog, methods=["GET"]),
         Route("/admin/profiles", list_profiles, methods=["GET"]),
         Route("/admin/profiles/{name}", put_profile, methods=["PUT"]),
         Route("/admin/tokens", list_tokens, methods=["GET"]),
