@@ -41,15 +41,54 @@ ISSUER = "mcp-router"
 TOKEN_PREFIX = "mcpr_"
 HANDLE_PREFIX = "rh_"
 USES = ("mcp", "events", "notice", "admin")  # what a token is good for; one use per token
-DEFAULT_TTL = 30 * 86400
+DEFAULT_TTL = 30 * 86400  # only the fallback: what a new token gets is the `default_ttl_days` setting (AuthStore.default_ttl)
+_UNSET: Any = object()  # "no ttl given", as opposed to an explicit None
 DEFAULT_SETTINGS: dict[str, Any] = {
     "max_ttl_days": 365,
+    "default_ttl_days": 30,  # what `token issue` gives when no expiry is asked for
     "lease_ttl_seconds": 900,
     "expose_hint_after": 3,  # proxied calls to one tool before the once-only hint; 0 = no hint
     "webhooks": [],
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _HANDLE = re.compile(r"rh_([0-9a-f]{10})-([0-9a-f]{12})")
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    """One setting the admin API and `auth settings` may change.
+
+    Only lifetimes are listed on purpose: `oauth` (client secrets), `webhooks` (signing secrets) and `base_url` are edited
+    in auth.json on the router host, never through an API a token can reach. `default` None means "the library's own"
+    (the setting is then simply not passed on).
+    """
+
+    key: str
+    unit: str
+    minimum: int
+    maximum: int
+    default: int | None
+    restart: bool  # True: read once at start-up, so a change needs a router restart
+    about: str
+
+
+EDITABLE: tuple[SettingSpec, ...] = (
+    SettingSpec("max_ttl_days", "days", 1, 3650, 365, False,
+                "the longest expiry `token issue` accepts (tokens that already exist keep theirs)"),
+    SettingSpec("default_ttl_days", "days", 1, 3650, 30, False,
+                "the expiry a new token gets when none is asked for (never above max_ttl_days)"),
+    SettingSpec("oauth_access_ttl_seconds", "seconds", 60, 366 * 86400, None, True,
+                "how long the access token of the router's own sign-in works (library default: 1 hour when the sign-in "
+                "provider issues refresh tokens, 1 year when it does not; it can only be shortened below that for a "
+                "provider without refresh tokens, such as a GitHub OAuth App)"),
+    SettingSpec("oauth_grant_days", "days", 1, 3650, None, True,
+                "how long an app stays signed in through refresh when the provider gives no end date of its own "
+                "(library default: 365)"),
+    SettingSpec("oauth_registration_days", "days", 1, 3650, None, True,
+                "how long an app's dynamic client registration is kept before it has to register again "
+                "(library default: never)"),
+)
+EDITABLE_KEYS = tuple(s.key for s in EDITABLE)
 
 
 def looks_like_handle(value: object) -> bool:
@@ -213,6 +252,69 @@ class AuthStore:
     def setting(self, key: str) -> Any:
         return self.data()["settings"].get(key, DEFAULT_SETTINGS.get(key))
 
+    def default_ttl(self) -> int:
+        """Seconds a new token lives when none is asked for (never more than the longest allowed)."""
+        longest = int(self.setting("max_ttl_days")) * 86400
+        return min(int(self.setting("default_ttl_days")) * 86400, longest)
+
+    def settings_view(self) -> list[dict[str, Any]]:
+        """The editable settings with their effective value, for the admin API and `auth settings`."""
+        stored = self.data()["settings"]
+        return [
+            {
+                "key": s.key,
+                "value": stored.get(s.key, s.default),
+                "default": s.default,
+                "explicit": s.key in stored,
+                "unit": s.unit,
+                "minimum": s.minimum,
+                "maximum": s.maximum,
+                "restart": s.restart,
+                "about": s.about,
+            }
+            for s in EDITABLE
+        ]
+
+    def set_settings(self, changes: dict[str, Any]) -> list[str]:
+        """Change editable settings; None puts a setting back to its default. All or nothing.
+
+        Returns the keys that changed AND are only read at start-up (so the router must be restarted for them).
+        """
+        if not isinstance(changes, dict) or not changes:
+            raise AuthError("give at least one setting to change")
+        specs = {s.key: s for s in EDITABLE}
+        for key, value in changes.items():
+            spec = specs.get(key)
+            if spec is None:
+                raise AuthError(f"unknown setting '{key}'; the editable ones are: {', '.join(EDITABLE_KEYS)}")
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise AuthError(f"{key} must be a whole number of {spec.unit}")
+            if not spec.minimum <= value <= spec.maximum:
+                raise AuthError(f"{key} must be between {spec.minimum} and {spec.maximum} {spec.unit}")
+
+        def change(d: dict[str, Any]) -> list[str]:
+            stored = d["settings"]
+            moved: list[str] = []
+            for key, value in changes.items():
+                if value is None:
+                    if stored.pop(key, None) is not None and specs[key].restart:
+                        moved.append(key)
+                elif stored.get(key) != value:
+                    stored[key] = value
+                    if specs[key].restart:
+                        moved.append(key)
+            longest = int(stored.get("max_ttl_days", DEFAULT_SETTINGS["max_ttl_days"]))
+            normal = int(stored.get("default_ttl_days", DEFAULT_SETTINGS["default_ttl_days"]))
+            if normal > longest:
+                raise AuthError(
+                    f"default_ttl_days ({normal}) cannot be above max_ttl_days ({longest}): change both in one call"
+                )
+            return moved
+
+        return self.update(change)
+
     @contextlib.contextmanager
     def _locked(self):
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -374,18 +476,23 @@ class AuthStore:
         self,
         identity: str,
         connection: str,
-        ttl: int = DEFAULT_TTL,
+        ttl: Any = _UNSET,
         grants: list[str] | None = None,
         use: str = "mcp",
         label: str = "",
     ) -> tuple[str, dict[str, Any]]:
-        """A new token. It is returned once and never stored; its record is."""
+        """A new token. It is returned once and never stored; its record is.
+
+        Leaving `ttl` out gives the `default_ttl_days` setting. Every token expires: an explicit None is refused.
+        """
         check_name(connection, "connection")
         if use not in USES:
             raise AuthError(f"use must be one of {', '.join(USES)}")
         if grants is not None:
             check_grants(grants)
         longest = int(self.setting("max_ttl_days")) * 86400
+        if ttl is _UNSET:
+            ttl = self.default_ttl()
         if not isinstance(ttl, int) or ttl <= 0 or ttl > longest:
             raise AuthError(f"a token needs an expiry between 1 second and {longest // 86400} days")
         now = int(time.time())

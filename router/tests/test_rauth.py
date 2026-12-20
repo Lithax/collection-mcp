@@ -191,3 +191,74 @@ def test_command_line(tmp_path, capsys):
     assert run("public-key") == 0 and "BEGIN PUBLIC KEY" in capsys.readouterr().out
     assert rauth_cli.parse_ttl("8w") == 8 * 7 * 86400
     json.loads(store.path.read_text())
+
+
+def test_default_expiry_is_a_setting_and_max_still_caps_it(tmp_path):
+    store = rauth.AuthStore(tmp_path / "auth")
+    store.set_identity("me", grants=["*"])
+    _, rec = store.issue("me", "app")
+    assert rec["expires"] - rec["created"] == 30 * 86400  # the shipped default
+    store.set_settings({"default_ttl_days": 7})
+    _, rec = store.issue("me", "app")
+    assert rec["expires"] - rec["created"] == 7 * 86400
+    _, rec = store.issue("me", "app", ttl=3600)  # an explicit expiry still wins
+    assert rec["expires"] - rec["created"] == 3600
+    # lowering the ceiling below the default is refused unless both move together; nothing is half-written
+    with pytest.raises(rauth.AuthError, match="default_ttl_days"):
+        store.set_settings({"max_ttl_days": 3})
+    assert store.setting("max_ttl_days") == 365 and store.setting("default_ttl_days") == 7
+    store.set_settings({"max_ttl_days": 3, "default_ttl_days": 2})
+    with pytest.raises(rauth.AuthError, match="between 1 second and 3 days"):
+        store.issue("me", "app", ttl=4 * 86400)
+    store.set_settings({"max_ttl_days": 90, "default_ttl_days": None})  # null = back to the default (30)
+    assert store.default_ttl() == 30 * 86400
+    # a hand-edited file that puts the default above the ceiling must not make `token issue` fail
+    store.update(lambda d: d["settings"].update({"max_ttl_days": 10, "default_ttl_days": 30}))
+    _, rec = store.issue("me", "app")
+    assert rec["expires"] - rec["created"] == 10 * 86400
+
+
+def test_settings_validation_and_what_is_never_editable(tmp_path):
+    store = rauth.AuthStore(tmp_path / "auth")
+    store.update(lambda d: d["settings"].update({"oauth": {"github": {"client_secret": "s3cret"}}, "base_url": "https://x"}))
+    keys = {s["key"] for s in store.settings_view()}
+    assert keys == set(rauth.EDITABLE_KEYS) and "oauth" not in keys and "webhooks" not in keys
+    assert "s3cret" not in json.dumps(store.settings_view())
+    for bad in ({"oauth": {}}, {"base_url": "https://evil"}, {"webhooks": []}, {"nope": 1}):
+        with pytest.raises(rauth.AuthError, match="unknown setting"):
+            store.set_settings(bad)
+    for bad in ({"max_ttl_days": 0}, {"max_ttl_days": 99999}, {"max_ttl_days": "90"}, {"max_ttl_days": True},
+                {"max_ttl_days": 1.5}, {"oauth_access_ttl_seconds": 5}):
+        with pytest.raises(rauth.AuthError):
+            store.set_settings(bad)
+    with pytest.raises(rauth.AuthError, match="at least one"):
+        store.set_settings({})
+    assert store.data()["settings"]["oauth"] == {"github": {"client_secret": "s3cret"}}  # untouched
+    # the three sign-in lifetimes are read at start-up: the answer says so, and only for a real change
+    assert store.set_settings({"oauth_access_ttl_seconds": 7200, "max_ttl_days": 100}) == ["oauth_access_ttl_seconds"]
+    assert store.set_settings({"oauth_access_ttl_seconds": 7200}) == []
+    assert store.set_settings({"oauth_access_ttl_seconds": None}) == ["oauth_access_ttl_seconds"]
+    view = {s["key"]: s for s in store.settings_view()}
+    assert view["max_ttl_days"]["explicit"] and view["max_ttl_days"]["value"] == 100
+    assert not view["oauth_access_ttl_seconds"]["explicit"] and view["oauth_access_ttl_seconds"]["value"] is None
+
+
+def test_command_line_settings(tmp_path, capsys):
+    store = rauth.AuthStore(tmp_path / "auth")
+    run = lambda *a: rauth_cli.main(list(a), store)  # noqa: E731
+    assert run("settings", "show") == 0
+    out = capsys.readouterr().out
+    assert "max_ttl_days = default" in out and "oauth_grant_days" in out
+    assert run("settings", "set", "max_ttl_days=90d", "default_ttl_days=14", "oauth_access_ttl_seconds=6h") == 0
+    captured = capsys.readouterr()
+    assert "restart" in captured.err and "oauth_access_ttl_seconds" in captured.err
+    assert store.setting("max_ttl_days") == 90 and store.setting("default_ttl_days") == 14
+    assert store.setting("oauth_access_ttl_seconds") == 6 * 3600
+    assert run("settings", "set", "max_ttl_days=36h") == 2  # days settings take whole days
+    assert run("settings", "set", "max_ttl_days") == 2 and run("settings", "set", "oauth=1") == 2
+    assert run("settings", "set", "default_ttl_days=default", "oauth_access_ttl_seconds=default") == 0
+    assert store.setting("default_ttl_days") == 30 and store.setting("oauth_access_ttl_seconds") is None
+    capsys.readouterr()
+    store.set_identity("me", grants=["*"])
+    assert run("token", "issue", "me", "work") == 0  # no --ttl: the setting decides
+    assert rauth_cli.parse_setting("oauth_grant_days", "2w") == 14 and rauth_cli.parse_setting("oauth_grant_days", "9") == 9

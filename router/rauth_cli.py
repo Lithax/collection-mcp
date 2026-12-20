@@ -25,6 +25,46 @@ def _when(ts: int | None) -> str:
     return time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(ts)) if ts else "-"
 
 
+def parse_setting(key: str, text: str) -> int | None:
+    """A value typed for `auth settings set`: 'default' resets; a bare number is in the setting's own unit; 90d, 12h work too."""
+    spec = next((s for s in rauth.EDITABLE if s.key == key), None)
+    if spec is None:
+        raise rauth.AuthError(f"unknown setting '{key}'; the editable ones are: {', '.join(rauth.EDITABLE_KEYS)}")
+    text = text.strip().lower()
+    if text in ("default", "reset", "none"):
+        return None
+    if text.isdigit():
+        return int(text)
+    seconds = parse_ttl(text)
+    if spec.unit == "days":
+        if seconds % 86400:
+            raise rauth.AuthError(f"{key} is in whole days: use a number of days or something like 90d")
+        return seconds // 86400
+    return seconds
+
+
+def _show_settings(store: rauth.AuthStore) -> None:
+    for s in store.settings_view():
+        value = "default" if not s["explicit"] else str(s["value"])
+        effective = "the library's own" if s["value"] is None else f"{s['value']} {s['unit']}"
+        restart = "  (needs a router restart)" if s["restart"] else ""
+        print(f"{s['key']} = {value}  [{effective}; {s['minimum']} to {s['maximum']} {s['unit']}]{restart}")
+        print(f"    {s['about']}")
+
+
+def _set_settings(args: argparse.Namespace, store: rauth.AuthStore) -> None:
+    changes: dict[str, int | None] = {}
+    for pair in args.pairs:
+        key, sep, text = pair.partition("=")
+        if not (sep and key.strip() and text.strip()):
+            raise rauth.AuthError(f"not KEY=VALUE: {pair!r}")
+        changes[key.strip()] = parse_setting(key.strip(), text)
+    restart = store.set_settings(changes)
+    _show_settings(store)
+    if restart:
+        print(f"note: {', '.join(restart)} is read at start-up: restart the router for it to apply", file=sys.stderr)
+
+
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="router.py auth", description="identities, tokens and grants of the router")
     area = ap.add_subparsers(dest="area", required=True)
@@ -58,12 +98,17 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--auto-expose", choices=("on", "off"))
     p.add_argument("--alias-expose", choices=("on", "off"))
 
+    st = area.add_parser("settings", help="token and sign-in lifetimes").add_subparsers(dest="cmd", required=True)
+    st.add_parser("show", help="the editable settings and their values")
+    p = st.add_parser("set", help="change settings: KEY=VALUE ... (a number, a duration such as 90d, or 'default')")
+    p.add_argument("pairs", nargs="+", metavar="KEY=VALUE")
+
     tok = area.add_parser("token").add_subparsers(dest="cmd", required=True)
     tok.add_parser("list")
     p = tok.add_parser("issue", help="print a new token (shown once)")
     p.add_argument("identity")
     p.add_argument("connection")
-    p.add_argument("--ttl", default="30d")
+    p.add_argument("--ttl", default=None, help="e.g. 12h, 30d, 8w (default: the default_ttl_days setting)")
     p.add_argument("--grant", action="append", help="narrows further; repeatable")
     p.add_argument("--use", choices=rauth.USES, default="mcp")
     p.add_argument("--label", default="")
@@ -124,6 +169,11 @@ def _run(args: argparse.Namespace, store: rauth.AuthStore) -> int:
             store.set_profile(
                 args.name, expose=args.expose, exposable=args.exposable, alias=alias, auto_expose=auto, alias_expose=alias_exp
             )
+    elif args.area == "settings":
+        if args.cmd == "show":
+            _show_settings(store)
+        else:
+            _set_settings(args, store)
     elif args.cmd == "list":
         for t in store.tokens():
             state = "revoked" if t.get("revoked") else "expired" if t["expires"] <= time.time() else "active"
@@ -132,8 +182,14 @@ def _run(args: argparse.Namespace, store: rauth.AuthStore) -> int:
                 f"  last_used={_when(t['last_used'])}  grants={t.get('grants') or 'all of the identity'}  {t.get('label', '')}"
             )
     elif args.cmd == "issue":
+        ask = {} if args.ttl is None else {"ttl": parse_ttl(args.ttl)}  # no --ttl: the default_ttl_days setting
         token, record = store.issue(
-            args.identity, args.connection, ttl=parse_ttl(args.ttl), grants=args.grant, use=args.use, label=args.label
+            args.identity,
+            args.connection,
+            grants=args.grant,
+            use=args.use,
+            label=args.label,
+            **ask,
         )
         print(token)
         print(f"id {record['id']}, expires {_when(record['expires'])}; this is the only time the token is shown",

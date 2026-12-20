@@ -67,20 +67,51 @@ issued by the built-in OAuth/OIDC provider, or `X-Tunnel-Secret` when configured
 
 Manage the store in `~/.config/mcp-router/auth.json` via `python router.py auth ...`:
 
-    python router.py auth key show                        # Ed25519 public key PEM for upstreams (e.g. sandbox)
-    python router.py auth identity set alice --grant 'sandbox.*' --grant '-sandbox.sandbox_destroy' --account github:173831442
+    python router.py auth public-key                      # Ed25519 public key PEM for upstreams (e.g. sandbox)
+    python router.py auth identity add alice --grant 'sandbox.*' --grant '-sandbox.sandbox_destroy' --account github:173831442
+    python router.py auth identity set alice --account github:173831442   # change an identity that exists
     python router.py auth connection set alice claude-work --profile vibecoding --grant 'sandbox.*'
     python router.py auth profile set vibecoding --expose 'sandbox.run_command' --exposable 'sandbox.*' --alias edit=sandbox.edit_file
-    python router.py auth token create alice claude-work --ttl 30d --label laptop
-    python router.py auth token create alice events --use events --grant 'events.read' --ttl 90d
-    python router.py auth token create alice local-hook --use notice --grant 'notice.push' --ttl 90d
+    python router.py auth token issue alice claude-work --ttl 30d --label laptop
+    python router.py auth token issue alice events --use events --grant 'events.read' --ttl 90d
+    python router.py auth token issue alice local-hook --use notice --grant 'notice.push' --ttl 90d
+    python router.py auth token issue owner routerctl-admin --use admin --ttl 30d
+    python router.py auth token list                      # expiry, revoked, last used
     python router.py auth token revoke <jti>
-    python router.py auth setting set expose_hint_after 3
-    python router.py auth handle list
+    python router.py auth settings show                   # token and sign-in lifetimes (next section)
+    python router.py auth settings set max_ttl_days=90 default_ttl_days=14
 
 - **Layer narrowing:** grants use `server.tool` globs (`-pattern` denies; deny wins, default deny). Effective access is `servers.json` (`allow_tools`/`deny_tools`) ∩ identity grants ∩ connection grants ∩ optional token grants.
 - **Upstream sessions & assertions:** upstream sessions are pooled by `(server, identity, connection, chat_scope)`. On every upstream call the router stamps a short-lived Ed25519 JWT (`X-Router-Identity` header on HTTP, `_meta["router_identity"]` on stdio) carrying `sub` (identity), `con` (connection), `profile`, and optional `handle`.
 - **Chat handles (`open()`):** the router mints `rh_...` handles bound to `(identity, connection)`, verifies ownership on calls, strips `handle` when the upstream tool schema does not accept it, and puts it into the signed identity assertion so stateless/shared connectors can keep per-chat defaults and shell sessions isolated.
+
+## Token and sign-in lifetimes
+
+The router sets its own lifetimes, so a router behind a plain tunnel needs nothing from the tunnel:
+
+- **ACL tokens (`mcpr_...`).** The expiry is chosen when a token is issued (`--ttl`, else `default_ttl_days`) and is signed into the token. It cannot be changed afterwards: issue a new token and revoke the old one.
+- **The router's own sign-in** (GitHub or OIDC through FastMCP, see Admin REST below): how long the access token and the grant live.
+
+Five settings control them, and can be changed without editing `auth.json`:
+
+    python router.py auth settings show
+    python router.py auth settings set max_ttl_days=90 default_ttl_days=14
+    python router.py auth settings set oauth_access_ttl_seconds=6h oauth_grant_days=60
+    python router.py auth settings set oauth_access_ttl_seconds=default      # back to the library's own value
+
+A value is a whole number in the setting's own unit, a duration such as `90d` or `6h`, or `default`. The same works over the admin API with an `admin` token: `PUT /admin/settings` with `{"settings": {"max_ttl_days": 90, "oauth_grant_days": null}}` (`null` resets) answers with the settings and `restart_needed`; `GET /admin/settings` lists them. From a shell on another machine: `routerctl admin settings` and `routerctl admin setting set ...`. A change is all or nothing.
+
+| setting | unit, range | default | takes effect |
+|---|---|---|---|
+| `max_ttl_days` | days, 1 to 3650 | 365 | at once: the longest expiry `token issue` accepts |
+| `default_ttl_days` | days, 1 to 3650 | 30 | at once: the expiry a token gets without `--ttl` (never above `max_ttl_days`) |
+| `oauth_access_ttl_seconds` | seconds, 60 to 31622400 | the library's own | after a restart: how long the sign-in's access token works |
+| `oauth_grant_days` | days, 1 to 3650 | the library's own (365) | after a restart: how long an app stays signed in through refresh |
+| `oauth_registration_days` | days, 1 to 3650 | the library's own (never) | after a restart: how long an app's dynamic client registration is kept |
+
+Only these five keys can be changed this way. `oauth` (client secrets), `webhooks` and the base URL stay in `auth.json` on the router host, out of reach of any token.
+
+What the sign-in lifetimes can do depends on the provider (read from the installed FastMCP source, not run against GitHub): a GitHub OAuth App returns no refresh token, so its access token can only be shortened below the library's one year, and a refresh keeps its original end date, so a sign-in does not slide. The Cloudflare worker has the same two knobs (`ACCESS_TOKEN_TTL_SECONDS`, `GRANT_LIFETIME_DAYS`) for connections that go through it.
 
 ## Tools
 | tool | purpose |
@@ -101,13 +132,13 @@ When `ROUTER_AUTH=required`:
 - A connection's native `tools/list` contains the router meta-tools plus `profile.expose` plus any active connection **leases** (filtered by the caller's grants). `ListToolsResult.ttl_ms` is set to the nearest lease expiry when active leases exist.
 - Static profile aliases (`alias = {"edit": "sandbox.edit_file"}`) always resolve inside `call()`, and appear in native `tools/list` only when `alias_expose = true`. Startup refuses aliases colliding with router meta-tools.
 - Connections with a live listener (WebSocket `/events` or stdio stream) receive `native` tool refreshes and `tools/list_changed`; other connections get `in-band` schemas from `expose` to invoke via `call()`.
-- `expose_hint_after` (e.g. `3`) appends a one-time hint after repeated unexposed `call()` invocations; `auto_expose` (per profile, off by default) automatically leases frequently used tools only on listening connections.
+- `expose_hint_after` (e.g. `3`; a key under `settings` in `auth.json`, which `auth settings` does not edit) appends a one-time hint after repeated unexposed `call()` invocations; `auto_expose` (per profile, off by default) automatically leases frequently used tools only on listening connections.
 
 ## Notices, Refresh Events & Admin REST API
 
 - **Notice / Push API (local-only):** start with `ROUTER_NOTICE_PORT=10444` (loopback only) or `ROUTER_NOTICE_SOCKET=/tmp/router-notice.sock`. External/upstream local hooks with a `use="notice"` token (`notice.push` grant) can `POST /notice` (`scope`: `connection` or `handle`, `text` <= 200 chars, `ttl_s` 1..3600, optional `key`, `source`). Notices are popped once and appended to the matching scope's next tool result. Eligible servers opt in with `"notices": true` in `servers.json`. The `notices.notify()` helper is a silent no-op when unconfigured.
 - **Refresh events (`/events`):** a `use="events"` token (`events.read` grant) exchanges `POST /events/ticket` for a single-use 60 s ticket and opens `WebSocket /events?ticket=...&after=<rev>` (JSON heartbeats every 20 s; emits `tool_refresh` with `{connection}` and no tool data) or falls back to `GET /events?after=<rev>&wait=25`. Configured webhooks (`auth.json` settings `webhooks` and `revocation_push_url`) receive HMAC-SHA256 (`X-Router-Signature`) and Ed25519 (`X-Router-Signature-JWT`) signed payloads.
-- **Admin REST & key discovery:** `GET /.well-known/router-public-key` serves the Ed25519 PEM. With a `use="admin"` token: `/admin/identities`, `/admin/identities/{name}`, `/admin/identities/{id}/connections/{name}`, `/admin/profiles`, `/admin/profiles/{name}`, `/admin/tokens`, `/admin/tokens/{jti}/revoke`, `/admin/revocations`, `/admin/servers`, `/admin/servers/{name}/manifest`.
+- **Admin REST & key discovery:** `GET /.well-known/router-public-key` serves the Ed25519 PEM. With a `use="admin"` token: `/admin/identities`, `/admin/identities/{name}`, `/admin/identities/{id}/connections/{name}`, `/admin/profiles`, `/admin/profiles/{name}`, `/admin/tokens`, `/admin/tokens/{jti}/revoke`, `/admin/revocations`, `/admin/settings` (GET, PUT: see Token and sign-in lifetimes), `/admin/servers`, `/admin/servers/{name}/manifest`.
 - **Trusted-issuer JWTs & built-in OAuth/OIDC:** configure `trusted_issuers` in `auth.json` settings (`public_key` / `public_key_file` / `jwks_url`, `issuer`, `audience`, `account_prefix` / `account_claim`) to accept signed assertions from an authenticating reverse proxy/Worker. For direct connectors without an authenticating edge proxy, configure `ROUTER_BASE_URL` + `oauth.github` or `oauth.oidc` in `auth.json` settings to mount FastMCP's `GitHubProvider` / `OIDCProxy` inside `MultiAuth` with router account allowlisting.
 
 Tests: `python -m pytest tests -q`, and `python tests/smoke_http.py` (starts a throwaway router over HTTP).

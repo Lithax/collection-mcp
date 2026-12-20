@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import inspect
 import json
 import os
 import re
@@ -418,6 +419,30 @@ class RouterOIDCProxy(OIDCProxy):
         return _enrich_oauth_token(self._router_store, validated, f"{self._account_prefix}:{sub}", self._account_prefix)
 
 
+def oauth_lifetime_kwargs(store: rauth.AuthStore, provider: type) -> dict[str, int]:
+    """The lifetimes of the router's own sign-in, from the settings (`auth settings`, PUT /admin/settings).
+
+    The router has to keep its connections alive on its own behind a dumb tunnel, so these are the same knobs the
+    Cloudflare worker has (ACCESS_TOKEN_TTL_SECONDS, GRANT_LIFETIME_DAYS). A setting that is not set is not passed, so
+    FastMCP's own defaults apply; one that this FastMCP version does not know is skipped with a note instead of a crash.
+    """
+    wanted: dict[str, int] = {}
+    seconds = store.setting("oauth_access_ttl_seconds")
+    if seconds:
+        wanted["fastmcp_access_token_expiry_seconds"] = int(seconds)
+    grant_days = store.setting("oauth_grant_days")
+    if grant_days:
+        wanted["fallback_refresh_token_expiry_seconds"] = int(grant_days) * 86400
+    registration_days = store.setting("oauth_registration_days")
+    if registration_days:
+        wanted["client_registration_ttl_seconds"] = int(registration_days) * 86400
+    known = inspect.signature(provider.__init__).parameters
+    for name in [n for n in wanted if n not in known]:
+        print(f"[router] this FastMCP does not support {name}: that sign-in lifetime setting is ignored", file=sys.stderr)
+        del wanted[name]
+    return wanted
+
+
 def build_auth_provider(
     store: rauth.AuthStore, internal_tokens: InternalTokenRegistry, auth_mode: str
 ) -> AuthProvider | None:
@@ -437,6 +462,7 @@ def build_auth_provider(
                 client_secret=os.path.expandvars(str(gh["client_secret"])),
                 base_url=base_url,
                 allowed_client_redirect_uris=gh.get("allowed_client_redirect_uris"),
+                **oauth_lifetime_kwargs(store, GitHubProvider),
             )
             return MultiAuth(server=gh_provider, verifiers=[verifier], base_url=base_url)
         oidc = oauth_cfg.get("oidc")
@@ -450,6 +476,7 @@ def build_auth_provider(
                 base_url=base_url,
                 audience=oidc.get("audience"),
                 allowed_client_redirect_uris=oidc.get("allowed_client_redirect_uris"),
+                **oauth_lifetime_kwargs(store, OIDCProxy),
             )
             return MultiAuth(server=oidc_provider, verifiers=[verifier], base_url=base_url)
 
@@ -664,14 +691,15 @@ def make_admin_routes(
             return auth
         try:
             body = await _read_json(request)
-            ttl = body.get("ttl", rauth.DEFAULT_TTL)
+            ttl = body.get("ttl")  # not sent: the router's default_ttl_days setting
+            ask = {} if ttl is None else {"ttl": int(ttl)}
             token, record = store.issue(
                 body["identity"],
                 body["connection"],
-                ttl=int(ttl),
                 grants=body.get("grants"),
                 use=body.get("use", "mcp"),
                 label=body.get("label", ""),
+                **ask,
             )
             return JSONResponse({"token": token, "record": record}, status_code=201)
         except KeyError as e:
@@ -699,6 +727,27 @@ def make_admin_routes(
         if isinstance(auth, JSONResponse):
             return auth
         return JSONResponse({"revoked": store.revocations()})
+
+    async def get_settings(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        return JSONResponse({"settings": store.settings_view()})
+
+    async def put_settings(request: Request) -> JSONResponse:
+        """Body: {"settings": {key: whole number | null}}; null puts the key back to its default. All or nothing."""
+        auth = _require_admin(request, "write")
+        if isinstance(auth, JSONResponse):
+            return auth
+        try:
+            body = await _read_json(request)
+            changes = body.get("settings")
+            if not isinstance(changes, dict):
+                return JSONResponse({"error": 'send {"settings": {"max_ttl_days": 90}}'}, status_code=400)
+            restart = store.set_settings(changes)
+            return JSONResponse({"settings": store.settings_view(), "restart_needed": restart})
+        except (rauth.AuthError, ValueError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
 
     async def list_servers(request: Request) -> JSONResponse:
         auth = _require_admin(request, "read")
@@ -749,6 +798,8 @@ def make_admin_routes(
         Route("/admin/tokens", create_token, methods=["POST"]),
         Route("/admin/tokens/{jti}/revoke", revoke_token, methods=["POST"]),
         Route("/admin/revocations", list_revocations, methods=["GET"]),
+        Route("/admin/settings", get_settings, methods=["GET"]),
+        Route("/admin/settings", put_settings, methods=["PUT"]),
         Route("/admin/servers", list_servers, methods=["GET"]),
         Route("/admin/servers/{name}/manifest", server_manifest, methods=["GET"]),
     ]
