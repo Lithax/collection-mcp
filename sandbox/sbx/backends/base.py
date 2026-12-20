@@ -8,6 +8,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import SbxError
 from ..util import CmdResult
 
 __all__ = ["PortMap", "Mount", "Spec", "Record", "ExecRequest", "Backend", "guest_wrap", "CmdResult", "GUEST_PYTHON"]
@@ -174,6 +175,13 @@ class Backend(abc.ABC):
     @abc.abstractmethod
     def destroy(self, rec: Record) -> None:
         """Remove everything. Must succeed (idempotently) even if the runtime object is already gone."""
+
+    def apply_limits(self, rec: Record) -> str:
+        """Make rec.spec's cpus, memory_mb and pids real on an EXISTING sandbox (rec.spec already holds the new
+        numbers). Return 'live' (a running sandbox changed at once) or 'saved' (takes effect the next time it
+        starts). Raise SbxError when this backend cannot; nothing is stored then."""
+        raise SbxError(f"{self.name} cannot change cpus, memory or pids after a sandbox is created; "
+                       "destroy it and create a new one")
 
     @abc.abstractmethod
     def status(self, rec: Record) -> str:

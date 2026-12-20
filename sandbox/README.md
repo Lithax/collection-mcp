@@ -182,7 +182,7 @@ config > built-in. The server fills defaults in *before* a tool is called, so an
 schemas are unchanged. A `null` value removes a key (`output={"json": null}`), `reset=true` clears everything the model set,
 `show_defaults` shows what is in effect, and a bad key or value changes nothing and says what is valid.
 
-**Input defaults** fill an argument when it is omitted: `sandbox` (also the `name` of `sandbox_info/start/stop/extend`, so
+**Input defaults** fill an argument when it is omitted: `sandbox` (also the `name` of `sandbox_info/start/stop/extend/update`, so
 `sandbox_info()` works), `session`, `timeout_seconds`, `details`, `max_depth`, `max_lines`, `max_results`, `max_matches`,
 `regex`, `case_sensitive`, `dry_run`. Deliberately **not** defaultable: what to act on (`path`, `command`, `content`, ...)
 and anything that widens what a call may do (`overwrite`, `recursive`, `network`, `ports`, `mounts`, `env`, `cwd`):
@@ -286,10 +286,16 @@ visible_owners       = []
 ## Tools
 
 `sandbox_backends, sandbox_create, sandbox_list, sandbox_info, sandbox_start, sandbox_stop, sandbox_destroy, sandbox_extend,
-image_list, image_pull, image_remove` · `list_allowed_directories, list_directory, directory_tree, file_info, read_file,
+sandbox_update, image_list, image_pull, image_remove` · `list_allowed_directories, list_directory, directory_tree, file_info, read_file,
 read_multiple_files, view_image, search_files, grep` · `write_file, append_file, edit_file, create_directory, move_path,
 copy_path, delete_path, transfer_files` (write tools exist only with `[fs] read_only = false`; `delete_path` also needs
 `allow_delete`) · `run_command, check_command, shell_info, reset_shell_session` · `set_defaults, show_defaults`.
+
+`sandbox_update(name?, cpus?, memory_mb?, pids?, ttl_seconds?)` changes the limits of a sandbox that exists, inside the same
+`[limits]` ceilings as `sandbox_create`. docker applies cpus, memory and pids at once (`docker update`, also on a stopped
+container); qemu stores them and uses them at the next start (the result says `saved`); lxc cannot (destroy and recreate).
+`ttl_seconds` counts from now and can never go past `max_ttl_seconds` counted from creation. Disk, network, ports, folder
+mappings and the image stay as created. The result lists what happened per field under `applied`.
 
 ## Tests and what they do and do not prove
 

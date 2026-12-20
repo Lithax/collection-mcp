@@ -166,6 +166,14 @@ class DockerBackend(Backend):
         if not r.ok and "No such" not in r.err():
             raise BackendError(f"docker rm: {r.message()}")
 
+    def apply_limits(self, rec: Record) -> str:
+        # `docker update` works on running and on stopped containers; memory and swap move together (no swap)
+        s = rec.spec
+        mem = f"{s.memory_mb}m"
+        self._run(["update", "--cpus", f"{s.cpus:g}", "--memory", mem, "--memory-swap", mem,
+                   "--pids-limit", str(s.pids), rec.runtime_name], "docker update")
+        return "live" if self.status(rec) == "running" else "saved"
+
     def status(self, rec: Record) -> str:
         r = run_cmd([self.bin, "inspect", "-f", "{{.State.Status}}", rec.runtime_name], timeout=20)
         if not r.ok:

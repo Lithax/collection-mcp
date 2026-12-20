@@ -1,6 +1,7 @@
 """SandboxManager: the one place that turns requests into validated, limit-checked runtime operations."""
 from __future__ import annotations
 
+import dataclasses
 import fnmatch
 import logging
 import posixpath
@@ -389,6 +390,68 @@ class Manager:
             self.reg.save(rec)
         self._audit("sandbox_extend", sandbox=name, seconds=seconds)
         return rec
+
+    def update(self, name: str, changes: dict[str, Any]) -> tuple[Record, dict[str, str]]:
+        """Change cpus, memory_mb, pids and/or ttl_seconds of an existing sandbox, inside the server's ceilings.
+
+        Returns the record and what happened per field: 'live' (applied to the running sandbox), 'saved' (applies
+        at the next start), 'unchanged', or for ttl_seconds 'applied'. Disk, network, ports, mounts and image
+        cannot change: that is a new sandbox. Nothing is stored when the backend refuses."""
+        unknown = set(changes) - {"cpus", "memory_mb", "pids", "ttl_seconds"}
+        if unknown:
+            raise SbxError(f"cannot change: {', '.join(sorted(unknown))} (only cpus, memory_mb, pids and ttl_seconds; "
+                           "disk, network, ports, folder mappings and the image are fixed when the sandbox is created)")
+        new = {k: v for k, v in changes.items() if v is not None}
+        if not new:
+            raise SbxError("nothing to change: give cpus, memory_mb, pids or ttl_seconds")
+        lim = self.cfg.limits
+        if "cpus" in new and not 0.1 <= float(new["cpus"]) <= lim.max_cpus:
+            raise SbxError(f"cpus must be between 0.1 and {lim.max_cpus:g}")
+        if "memory_mb" in new and not 64 <= int(new["memory_mb"]) <= lim.max_memory_mb:
+            raise SbxError(f"memory_mb must be between 64 and {lim.max_memory_mb}")
+        if "pids" in new and not 8 <= int(new["pids"]) <= lim.max_pids:
+            raise SbxError(f"pids must be between 8 and {lim.max_pids}")
+        if "ttl_seconds" in new:
+            ttl = int(new["ttl_seconds"])
+            if ttl < 0:
+                raise SbxError("ttl_seconds must not be negative")
+            if ttl == 0 and lim.max_ttl_seconds:
+                raise SbxError(f"this server does not allow sandboxes without a time limit "
+                               f"(ttl_seconds must be between 1 and {lim.max_ttl_seconds})")
+        rec = self.get(name)
+        be = self.backend(rec.backend)
+        done: dict[str, str] = {}
+        with self.reg.lock(name):
+            rec = self.reg.get(name)
+            if rec.state == "creating":
+                raise SbxError(f"sandbox {name!r} is still being created")
+            s = rec.spec
+            res = {k: type(getattr(s, k))(new[k]) for k in ("cpus", "memory_mb", "pids") if k in new}
+            res = {k: v for k, v in res.items() if getattr(s, k) != v}
+            for k in ("cpus", "memory_mb", "pids"):
+                if k in new and k not in res:
+                    done[k] = "unchanged"
+            now = self.reg.now()
+            expires = rec.expires_at
+            if "ttl_seconds" in new:
+                ttl = int(new["ttl_seconds"])
+                expires = now + ttl if ttl else 0.0
+                if ttl and lim.max_ttl_seconds and expires > rec.created_at + lim.max_ttl_seconds:
+                    left = max(0, int(rec.created_at + lim.max_ttl_seconds - now))
+                    raise SbxError(f"that would outlive the server's maximum lifetime of {lim.max_ttl_seconds}s "
+                                   f"counted from creation: at most {left}s from now")
+            if res:
+                trial = dataclasses.replace(rec, spec=dataclasses.replace(s, **res))
+                how = be.apply_limits(trial)           # raises before anything is stored
+                rec.spec = trial.spec
+                done.update({k: how for k in res})
+            if "ttl_seconds" in new:
+                rec.spec.ttl_seconds = int(new["ttl_seconds"])
+                rec.expires_at = expires
+                done["ttl_seconds"] = "applied"
+            self.reg.save(rec)
+        self._audit("sandbox_update", sandbox=name, **{k: new[k] for k in new})
+        return rec, done
 
     def get(self, name: str) -> Record:
         rec = self.reg.get(name)

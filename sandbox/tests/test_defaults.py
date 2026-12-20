@@ -113,7 +113,7 @@ def test_transfer_files_both_ends_get_the_default():
 def test_lifecycle_name_is_filled_but_never_for_create_or_destroy():
     sd = D.SessionDefaults()
     sd.apply({"sandbox": "work"})
-    for tool in ("sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend"):
+    for tool in ("sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend", "sandbox_update"):
         a = {}
         sd.fill(tool, {"name": {}}, a)
         assert a == {"name": "work"}, tool
@@ -289,9 +289,9 @@ def test_nothing_that_must_stay_explicit_is_reachable_through_a_default(tmp_path
     assert not fed & {"path", "paths", "source", "destination", "source_path", "destination_path", "command",
                       "content", "edits", "overwrite", "recursive", "network", "ports", "mounts", "env", "cwd",
                       "stdin", "pattern", "approve"}
-    # `name` is fed only for the four lifecycle tools that act on an existing sandbox
+    # `name` is fed only for the five lifecycle tools that act on an existing sandbox
     assert {t for spec in D.INPUT.values() for t, p in spec.targets if p == "name"} == \
-        {"sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend"}
+        {"sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend", "sandbox_update"}
 
 
 def test_out_fields_mirror_the_output_table():
@@ -605,7 +605,7 @@ def test_defaults_tools_are_annotated_so_clients_do_not_prompt(tmp_path, fake_do
         assert tools[n].annotations.readOnlyHint is True
     assert "sandbox" in tools["set_defaults"].description and "status" in tools["set_defaults"].description
     # the lifecycle tools that now accept a default no longer REQUIRE a name in their schema
-    for n in ("sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend"):
+    for n in ("sandbox_info", "sandbox_start", "sandbox_stop", "sandbox_extend", "sandbox_update"):
         assert "name" not in tools[n].parameters.get("required", []), n
     assert "name" in tools["sandbox_destroy"].parameters["required"]
 

@@ -226,6 +226,7 @@ async def test_owner_isolation_and_identity_policies(tmp_path, fake_docker):
         ("sandbox_start", {"name": "alice-box"}),
         ("sandbox_destroy", {"name": "alice-box"}),
         ("sandbox_extend", {"name": "alice-box", "seconds": 60}),
+        ("sandbox_update", {"name": "alice-box", "memory_mb": 256}),
         ("list_directory", {"sandbox": "alice-box", "path": "/workspace/a"}),
         ("run_command", {"sandbox": "alice-box", "command": "echo hi"}),
     ]:

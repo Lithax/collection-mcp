@@ -395,6 +395,10 @@ class QemuBackend(Backend):
                 pass
         shutil.rmtree(os.path.join(p["dir"], "seed"), ignore_errors=True)
 
+    def apply_limits(self, rec: Record) -> str:
+        # the VM's command line is built from the stored spec on every start, so the record is all there is to change
+        return "saved"
+
     def status(self, rec: Record) -> str:
         if not os.path.exists(self._paths(rec)["disk"]):
             return "missing"

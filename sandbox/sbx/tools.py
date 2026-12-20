@@ -480,6 +480,26 @@ def register_sandbox_tools(mcp: FastMCP, hub: Hub) -> None:
         rec = mgr.extend(sname, seconds)
         return f"{sname} now expires in {int(rec.expires_at - mgr.reg.now())}s"
 
+    @tool(read_only=False)
+    def sandbox_update(
+        name: SandboxName = None,
+        cpus: Annotated[float | None, Field(description="New CPU limit, e.g. 0.5 or 2.", gt=0)] = None,
+        memory_mb: Annotated[int | None, Field(description="New memory limit in MiB (no swap).", ge=64)] = None,
+        pids: Annotated[int | None, Field(description="New maximum number of processes.", ge=8)] = None,
+        ttl_seconds: Annotated[int | None, Field(description="New lifetime counted from now (0 = no time limit, only if the server allows it).", ge=0)] = None,
+    ) -> str:
+        """Change the CPU, memory, process or lifetime limit of an existing sandbox, never above the server's
+        ceilings. docker applies cpus, memory and pids at once; qemu at the next start; lxc cannot. The disk,
+        network, ports, folder mappings and image are fixed when the sandbox is created."""
+        sname = hub.sandbox_name(name)
+        mgr.get_for(sname, hub.caller())
+        rec, applied = mgr.update(sname, {"cpus": cpus, "memory_mb": memory_mb, "pids": pids, "ttl_seconds": ttl_seconds})
+        d = mgr.describe(rec)
+        d["applied"] = applied
+        if "saved" in applied.values():
+            d["note"] = "saved: the new limits take effect the next time this sandbox starts"
+        return hub.dump(d)
+
     @tool(read_only=True)
     def image_list(backend: BackendName = None) -> str:
         """List images available for a backend (only those on the server's allow-list)."""

@@ -38,6 +38,13 @@ elif cmd == "stop":
     n = a[-1]; c = load(n); c["state"] = "exited"; save(n, c)
 elif cmd == "rm":
     n = a[-1]; load(n); os.unlink(path(n))
+elif cmd == "update":
+    n = a[-1]; c = load(n)
+    lim = c.setdefault("limits", {})
+    for flag in ("--cpus", "--memory", "--memory-swap", "--pids-limit"):
+        if flag in a: lim[flag] = a[a.index(flag) + 1]
+    save(n, c)
+    print(n)
 elif cmd == "inspect":
     n = a[-1]; c = load(n)
     if "-f" in a: print(c["state"])

@@ -155,3 +155,99 @@ def test_images_listing_is_filtered_and_pull_checked(mgr, cfg):
     rec = mgr.create("inuse", {})
     with pytest.raises(SbxError, match="in use"):
         mgr.remove_image("docker", rec.spec.image)
+
+
+# ------------------------------------------------------------------ sandbox_update (limits of an existing sandbox)
+
+def _docker_updates(fake_docker):
+    return [c for c in calls(fake_docker) if c[0] == "update"]
+
+
+def test_update_changes_limits_live_on_docker_and_keeps_them(mgr, fake_docker, cfg):
+    rec = mgr.create("up1", {})
+    rec, done = mgr.update("up1", {"cpus": 2, "memory_mb": 1536, "pids": 300})
+    assert done == {"cpus": "live", "memory_mb": "live", "pids": "live"}
+    assert (rec.spec.cpus, rec.spec.memory_mb, rec.spec.pids) == (2.0, 1536, 300)
+    (upd,) = _docker_updates(fake_docker)
+    assert upd[upd.index("--cpus") + 1] == "2" and upd[upd.index("--memory") + 1] == "1536m"
+    assert upd[upd.index("--memory-swap") + 1] == "1536m" and upd[upd.index("--pids-limit") + 1] == "300"
+    again = Manager(cfg).get("up1")                       # stored, not just in memory
+    assert (again.spec.cpus, again.spec.memory_mb, again.spec.pids) == (2.0, 1536, 300)
+    assert mgr.describe(again, live=False)["memory_mb"] == 1536
+
+
+def test_update_on_a_stopped_sandbox_is_saved_for_the_next_start(mgr, fake_docker):
+    mgr.create("up2", {})
+    mgr.stop("up2")
+    rec, done = mgr.update("up2", {"memory_mb": 512})
+    assert done == {"memory_mb": "saved"} and rec.spec.memory_mb == 512
+
+
+def test_update_skips_values_that_do_not_change(mgr, fake_docker):
+    rec = mgr.create("up3", {})
+    rec, done = mgr.update("up3", {"cpus": rec.spec.cpus, "pids": 100})
+    assert done == {"cpus": "unchanged", "pids": "live"}
+    (upd,) = _docker_updates(fake_docker)
+    assert upd[upd.index("--pids-limit") + 1] == "100"
+    _, done = mgr.update("up3", {"cpus": rec.spec.cpus})
+    assert done == {"cpus": "unchanged"} and len(_docker_updates(fake_docker)) == 1
+
+
+def test_update_respects_the_server_ceilings(mgr, fake_docker):
+    mgr.create("up4", {})
+    for changes, msg in [({"cpus": 99}, "cpus must be"), ({"cpus": 0.01}, "cpus must be"),
+                         ({"memory_mb": 10**6}, "memory_mb must be"), ({"memory_mb": 8}, "memory_mb must be"),
+                         ({"pids": 1}, "pids must be"), ({"pids": 10**6}, "pids must be"),
+                         ({"ttl_seconds": 0}, "does not allow sandboxes without a time limit"),
+                         ({"ttl_seconds": -1}, "must not be negative"),
+                         ({"disk_mb": 5000}, "cannot change: disk_mb"), ({"network": "outbound"}, "cannot change: network"),
+                         ({}, "nothing to change"), ({"cpus": None}, "nothing to change")]:
+        with pytest.raises(SbxError, match=msg):
+            mgr.update("up4", changes)
+    assert _docker_updates(fake_docker) == []
+    with pytest.raises(SbxError, match="no such sandbox"):
+        mgr.update("nope", {"cpus": 1})
+
+
+def test_update_stores_nothing_when_the_runtime_refuses(mgr, fake_docker):
+    rec = mgr.create("up5", {})
+    os.unlink(os.path.join(fake_docker, f"c_{rec.runtime_name}.json"))      # the container vanished
+    before = (rec.spec.cpus, rec.spec.memory_mb)
+    with pytest.raises(SbxError):
+        mgr.update("up5", {"cpus": 1, "memory_mb": 256, "ttl_seconds": 30})
+    now = mgr.reg.get("up5")
+    assert (now.spec.cpus, now.spec.memory_mb) == before
+    assert now.spec.ttl_seconds != 30
+
+
+def test_update_ttl_counts_from_now_and_never_outlives_the_maximum(tmp_path, fake_docker):
+    m = Manager(make_cfg(tmp_path, limits={"max_ttl_seconds": 1000}))
+    rec = m.create("up6", {"ttl_seconds": 100})
+    t0 = time.time()
+    rec, done = m.update("up6", {"ttl_seconds": 900})
+    assert done == {"ttl_seconds": "applied"} and rec.spec.ttl_seconds == 900
+    assert abs(rec.expires_at - (t0 + 900)) < 5
+    assert m.describe(rec, live=False)["expires_in_seconds"] in range(895, 901)
+    assert _docker_updates(fake_docker) == []                  # a lifetime change never touches the runtime
+    with pytest.raises(SbxError, match="maximum lifetime"):
+        m.update("up6", {"ttl_seconds": 1000})                 # created a moment ago: 1000 s from now is too long
+    with pytest.raises(SbxError, match="between 1 and 1000|maximum"):
+        m.update("up6", {"ttl_seconds": 0})
+    assert m.reg.get("up6").spec.ttl_seconds == 900
+
+
+def test_update_ttl_zero_is_allowed_when_the_server_has_no_maximum(tmp_path, fake_docker):
+    m = Manager(make_cfg(tmp_path, limits={"max_ttl_seconds": 0}, sandbox={"ttl_seconds": 0}))
+    m.create("up7", {})
+    rec, _ = m.update("up7", {"ttl_seconds": 0, "memory_mb": 900})
+    assert rec.expires_at == 0.0 and rec.spec.memory_mb == 900
+
+
+def test_only_docker_and_qemu_can_change_limits():
+    from sbx.backends.base import Backend
+    from sbx.backends.lxc import LxcBackend
+    from sbx.backends.qemu import QemuBackend
+    assert LxcBackend.apply_limits is Backend.apply_limits       # no live or saved path: refuses
+    with pytest.raises(SbxError, match="cannot change cpus, memory or pids"):
+        Backend.apply_limits(object.__new__(LxcBackend), None)
+    assert QemuBackend.apply_limits(object.__new__(QemuBackend), None) == "saved"

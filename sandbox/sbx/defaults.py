@@ -54,7 +54,7 @@ INPUT: dict[str, InputKey] = {
     "sandbox": InputKey("sandbox", "name or 'host'",
                         (("*", "sandbox"), ("*", "source_sandbox"), ("*", "destination_sandbox"),
                          ("sandbox_info", "name"), ("sandbox_start", "name"),
-                         ("sandbox_stop", "name"), ("sandbox_extend", "name"))),
+                         ("sandbox_stop", "name"), ("sandbox_extend", "name"), ("sandbox_update", "name"))),
     # not reset_shell_session: there an omitted `session` means "all of them".
     "session": InputKey("session", "", (("run_command", "session"),)),
     "timeout_seconds": InputKey("int", "", (("run_command", "timeout_seconds"),), lo=1),

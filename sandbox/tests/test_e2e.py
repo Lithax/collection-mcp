@@ -130,6 +130,14 @@ async def test_full_workflow(tmp_path, fake_docker):
 
         err, out = await c.call("sandbox_list")
         assert '"name": "dev"' in out and '"runtime_state": "running"' in out
+        err, out = await c.call("sandbox_update", name="dev", memory_mb=512, cpus=1.5)
+        assert not err, out
+        upd = json.loads(out)
+        assert upd["memory_mb"] == 512 and upd["cpus"] == 1.5 and upd["applied"] == {"cpus": "live", "memory_mb": "live"}
+        err, out = await c.call("sandbox_update", name="dev", memory_mb=10**6)
+        assert err and "memory_mb must be" in out
+        err, out = await c.call("sandbox_update", name="dev")
+        assert err and "nothing to change" in out
         err, out = await c.call("delete_path", path="copied.txt", sandbox="dev")
         assert not err and "trash" in out
         err, out = await c.call("sandbox_stop", name="dev")
