@@ -81,6 +81,8 @@ class FakeRouter:
         self.sessions: set[str] = set()
         self.sandboxes: dict[str, dict[str, Any]] = {"work": _sandbox("work"), "old": _sandbox("old", "stopped")}
         self.files: dict[tuple[str, str], str] = {}
+        self.dirs: set[tuple[str, str]] = set()  # directories made by mkdir (others exist because a file is below them)
+        self.read_budget: int | None = None  # a test sets it to make read_file truncate, as the real server does
         self.images: list[dict[str, Any]] = [{"ref": "python:3.12-slim", "size_mb": 130}]
         self.defaults: dict[str, dict[str, Any]] = {}  # chat handle -> what set_defaults stored
         self.shell_resets: list[dict[str, Any]] = []
@@ -405,26 +407,212 @@ class FakeRouter:
             if cmd == "sleep":
                 return text("TIMED OUT after 1s; the command was killed")
             return text(f"exit code: 0  (0.01s)\n--- stdout ---\nran: {cmd}")
-        if tool == "write_file":
-            key = (box, str(a["path"]))
-            if key in self.files and not a.get("overwrite"):
-                return self._error(f"{a['path']} exists; pass overwrite=true")
-            self.files[key] = str(a.get("content", ""))
-            return text(f"wrote {len(self.files[key])} bytes to {a['path']}")
-        if tool == "append_file":
-            key = (box, str(a["path"]))
-            self.files[key] = self.files.get(key, "") + str(a.get("content", ""))
-            return text(f"appended to {a['path']}")
-        if tool == "read_file":
-            key = (box, str(a["path"]))
-            return text(self.files[key]) if key in self.files else self._error(f"no such file: {a['path']}")
-        if tool == "list_directory":
-            names = sorted(p for (b, p) in self.files if b == box)
-            return text("\n".join(f"[F] {n}" for n in names) or "(empty)")
-        if tool == "delete_path":
-            return text(f"deleted {a['path']}") if self.files.pop((box, str(a["path"])), None) is not None \
-                else self._error(f"no such path: {a['path']}")
+        if tool in ("write_file", "append_file", "read_file", "list_directory", "delete_path", "file_info", "create_directory",
+                    "move_path", "copy_path", "search_files", "grep", "transfer_files"):
+            return self._file_tool(tool, a, box)
         return self._error(f"unknown or denied tool '{tool}'")
+
+    # -- files: a small file system that answers in the real server's text formats ---------------------
+    MTIME = "2026-12-20 10:00:00Z"
+
+    @staticmethod
+    def _abs(path: Any) -> str:
+        """A path as the server resolves it: relative paths start at /workspace; . and .. are folded."""
+        raw = str(path or ".")
+        parts: list[str] = []
+        for seg in (raw if raw.startswith("/") else "/workspace/" + raw).split("/"):
+            if seg in ("", "."):
+                continue
+            if seg == "..":
+                if parts:
+                    parts.pop()
+                continue
+            parts.append(seg)
+        return "/" + "/".join(parts)
+
+    @staticmethod
+    def _size(n: int) -> str:
+        for unit in ("B", "KB", "MB", "GB"):
+            if n < 1024 or unit == "GB":
+                return "%d B" % n if unit == "B" else "%.1f %s" % (n, unit)
+            n //= 1024
+        return "%d B" % n
+
+    def _file_key(self, box: str, path: Any) -> tuple[str, str] | None:
+        want = self._abs(path)
+        return next((k for k in self.files if k[0] == box and self._abs(k[1]) == want), None)
+
+    def _below(self, box: str, path: Any) -> list[tuple[str, str]]:
+        prefix = self._abs(path).rstrip("/") + "/"
+        return [k for k in self.files if k[0] == box and self._abs(k[1]).startswith(prefix)]
+
+    def _is_dir(self, box: str, path: Any) -> bool:
+        want = self._abs(path)
+        return want == "/workspace" or (box, want) in self.dirs or bool(self._below(box, path)) or any(
+            b == box and d.startswith(want.rstrip("/") + "/") for b, d in self.dirs)
+
+    def _file_tool(self, tool: str, a: dict[str, Any], box: str) -> dict[str, Any]:
+        import fnmatch
+        import hashlib
+        import re
+        text, err = self._text, self._error
+        path = a.get("path")
+        if tool == "write_file":
+            if self._is_dir(box, path):
+                return err(f"{path} is a directory")
+            key = self._file_key(box, path)
+            if key is not None and not a.get("overwrite"):
+                return err(f"{path} exists; pass overwrite=true")
+            key = key or (box, str(path))
+            self.files[key] = str(a.get("content", ""))
+            return text(f"wrote {len(self.files[key])} bytes to {path}")
+        if tool == "append_file":
+            key = self._file_key(box, path) or (box, str(path))
+            self.files[key] = self.files.get(key, "") + str(a.get("content", ""))
+            return text(f"appended to {path}")
+        if tool == "read_file":
+            key = self._file_key(box, path)
+            if key is None:
+                return err(f"{path} is a directory" if self._is_dir(box, path) else f"no such file: {path}")
+            first = max(int(a.get("start_line") or 1), 1)
+            limit = a.get("max_lines")
+            kept: list[str] = []
+            used, more = 0, None
+            for line in self.files[key].splitlines(keepends=True)[first - 1:]:
+                if limit is not None and len(kept) >= int(limit):
+                    more = "line limit"
+                    break
+                if self.read_budget is not None and used + len(line) > self.read_budget:
+                    more = f"{self.read_budget}-byte limit"
+                    break
+                kept.append(line)
+                used += len(line)
+            body = "".join(kept)
+            if more:
+                body += f"\n\n[truncated at {more}; continue with start_line={first + len(kept)}]"
+            return text(body)
+        if tool == "list_directory":
+            if not self._is_dir(box, path or "."):
+                return err("not a directory")
+            base = self._abs(path or ".")
+            prefix = base.rstrip("/") + "/"
+            rows: dict[str, tuple[str, int | None]] = {}
+            for key in self._below(box, base):
+                head, _, rest = self._abs(key[1])[len(prefix):].partition("/")
+                if rest:
+                    rows.setdefault(head, ("dir", None))
+                else:
+                    rows[head] = ("file", len(self.files[key].encode()))
+            for b, d in self.dirs:
+                if b == box and d.startswith(prefix) and d[len(prefix):]:
+                    rows.setdefault(d[len(prefix):].split("/")[0], ("dir", None))
+            ordered = sorted(rows.items(), key=lambda kv: (kv[1][0] != "dir", kv[0].lower()))
+            lines = [f"{base}  ({len(ordered)} entries)"]
+            for name, (kind, size) in ordered:
+                line = f"[DIR]  {name}/" if kind == "dir" else f"[FILE] {name}"
+                if a.get("details"):
+                    line += ("  " + self._size(size)) if size is not None else ""
+                    line += "  " + self.MTIME
+                lines.append(line)
+            return text("\n".join(lines))
+        if tool == "file_info":
+            key = self._file_key(box, path)
+            if key is None and not self._is_dir(box, path):
+                return err(f"no such path: {path}")
+            info: dict[str, Any] = {"path": self._abs(path), "type": "file" if key else "directory",
+                                    "size": len(self.files[key].encode()) if key else 4096, "modified": self.MTIME,
+                                    "mode": "0o644" if key else "0o755"}
+            if a.get("include_hash") and key:
+                info["sha256"] = hashlib.sha256(self.files[key].encode()).hexdigest()
+            return text(json.dumps(info, indent=2))
+        if tool == "create_directory":
+            if self._file_key(box, path) is not None:
+                return err(f"{path} is a file")
+            self.dirs.add((box, self._abs(path)))
+            return text(f"created {path}")
+        if tool in ("move_path", "copy_path"):
+            src, dst, moving = a.get("source"), a.get("destination"), tool == "move_path"
+            skey = self._file_key(box, src)
+            if skey is not None:
+                pairs = [(skey, (box, str(dst)))]
+            elif self._is_dir(box, src):
+                sbase, dbase = self._abs(src).rstrip("/"), self._abs(dst).rstrip("/")
+                self.dirs.add((box, dbase))  # the destination folder exists even if it ends up empty
+                if moving:
+                    self.dirs.discard((box, sbase))
+                pairs = [(k, (box, dbase + self._abs(k[1])[len(sbase):])) for k in self._below(box, src)]
+                for b, d in list(self.dirs):
+                    if b == box and (d == sbase or d.startswith(sbase + "/")):
+                        self.dirs.add((box, dbase + d[len(sbase):]))
+                        if moving:
+                            self.dirs.discard((b, d))
+            else:
+                return err(f"no such path: {src}")
+            for _, new in pairs:
+                if self._file_key(box, new[1]) is not None and not a.get("overwrite"):
+                    return err(f"{new[1]} exists; pass overwrite=true")
+            for old, new in pairs:
+                content = self.files[old]
+                if (clash := self._file_key(box, new[1])) is not None:
+                    del self.files[clash]
+                if moving and old in self.files:
+                    del self.files[old]
+                self.files[new] = content
+            return text(f"{'moved' if moving else 'copied'} {src} to {dst}")
+        if tool == "delete_path":
+            key = self._file_key(box, path)
+            if key is not None:
+                del self.files[key]
+                return text(f"deleted {path}")
+            if not self._is_dir(box, path):
+                return err(f"no such path: {path}")
+            base = self._abs(path)
+            if base == "/workspace":
+                return err("refusing to delete the root folder")
+            full = bool(self._below(box, path)) or any(b == box and d.startswith(base + "/") for b, d in self.dirs)
+            if full and not a.get("recursive"):
+                return err(f"{path} is not empty; pass recursive=true")
+            for k in self._below(box, path):
+                del self.files[k]
+            self.dirs = {(b, d) for b, d in self.dirs if not (b == box and (d == base or d.startswith(base + "/")))}
+            return text(f"deleted {path}")
+        if tool in ("search_files", "grep"):
+            prefix = self._abs(a.get("path") or ".").rstrip("/") + "/"
+            inside = sorted((self._abs(k[1]), v) for k, v in self.files.items()
+                            if k[0] == box and self._abs(k[1]).startswith(prefix))
+            cap = int(a["max_results"] if tool == "search_files" and a.get("max_results") else a.get("max_matches") or 0) or None
+            if tool == "search_files":
+                hits = [full for full, _ in inside if fnmatch.fnmatch(full.rsplit("/", 1)[-1], str(a.get("pattern")))]
+            else:
+                try:
+                    rx = re.compile(str(a.get("pattern")) if a.get("regex") else re.escape(str(a.get("pattern"))),
+                                    0 if a.get("case_sensitive") else re.IGNORECASE)
+                except re.error as exc:
+                    return err(f"bad regular expression: {exc}")
+                glob = a.get("file_glob")
+                hits = [f"{full}:{n}: {line}" for full, content in inside
+                        if not glob or fnmatch.fnmatch(full.rsplit("/", 1)[-1], str(glob))
+                        for n, line in enumerate(content.splitlines(), 1) if rx.search(line)]
+            body = "\n".join(hits[:cap]) or "no matches"
+            if cap and len(hits) > cap:
+                body += f"\n[truncated at {cap} results]"
+            return text(body)
+        # transfer_files
+        src_box, dst_box = a.get("source_sandbox") or "work", a.get("destination_sandbox") or "work"
+        for name in (src_box, dst_box):
+            if name == "host":
+                return err("host transfers are not enabled on this server")
+            if name not in self.sandboxes:
+                return err(f"no sandbox named '{name}'")
+        skey = self._file_key(src_box, a.get("source_path"))
+        if skey is None:
+            return err(f"no such file: {a.get('source_path')}")
+        if (clash := self._file_key(dst_box, a.get("destination_path"))) is not None:
+            if not a.get("overwrite"):
+                return err(f"{a.get('destination_path')} exists; pass overwrite=true")
+            del self.files[clash]
+        self.files[(dst_box, str(a.get("destination_path")))] = self.files[skey]
+        return text(f"transferred {a.get('source_path')} ({src_box}) to {a.get('destination_path')} ({dst_box})")
 
     # -- admin REST ------------------------------------------------------------------------------
     def _admin(self, h: BaseHTTPRequestHandler, method: str, path: str, raw: bytes) -> None:

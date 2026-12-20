@@ -561,7 +561,7 @@ class TestFiles(RouterCase):
         self.assertEqual(self.run_cli("file", "read", "notes.md").out, "hi\n")
         self.assertEqual(self.run_cli("file", "append", "notes.md", "--text", "!").code, 0)
         self.assertEqual(self.fake.files[("work", "notes.md")], "hi!")
-        self.assertIn("[F] notes.md", self.run_cli("file", "ls").out)
+        self.assertIn("[FILE] notes.md", self.run_cli("file", "ls").out)
         self.assertEqual(self.run_cli("file", "rm", "notes.md").out, "deleted notes.md\n")
         self.assertEqual(self.fake.files, {})
 

@@ -383,6 +383,94 @@ class TestSandboxPages(WebCase):
         self.assertEqual((nothing["ok"], nothing["exit_code"]), (False, 2))
 
 
+class TestFilesPage(WebCase):
+    """What the Files page asks for. The server answers in text; the page parses the listing, so its format is pinned here."""
+
+    def test_a_listing_names_the_folder_and_puts_folders_first(self):
+        self.call("files.write", {"path": "/workspace/a.txt", "content": "hello"})
+        self.call("files.write", {"path": "/workspace/sub/b.py", "content": "x = 1\n"})
+        self.call("files.mkdir", {"path": "/workspace/empty"})
+        plain = self.call("files.ls", {})
+        self.assertEqual(plain["kind"], "text")
+        self.assertEqual(plain["data"].splitlines(), ["/workspace  (3 entries)", "[DIR]  empty/", "[DIR]  sub/", "[FILE] a.txt"])
+        detailed = self.call("files.ls", {"details": True})["data"].splitlines()
+        self.assertEqual(detailed[3], "[FILE] a.txt  5 B  2026-12-20 10:00:00Z")
+        self.assertEqual(detailed[1], "[DIR]  empty/  2026-12-20 10:00:00Z")
+        inner = self.call("files.ls", {"path": "sub", "details": True})["data"].splitlines()
+        self.assertEqual(inner[0], "/workspace/sub  (1 entries)")
+        refused = self.call("files.ls", {"path": "a.txt"})
+        self.assertEqual((refused["ok"], refused["message"]), (False, "not a directory"))
+
+    def test_a_new_file_does_not_replace_and_a_saved_one_does(self):
+        first = self.call("files.write", {"path": "/workspace/n.txt", "content": "one", "overwrite": False})
+        self.assertTrue(first["ok"], first)
+        clash = self.call("files.write", {"path": "/workspace/n.txt", "content": "two", "overwrite": False})
+        self.assertFalse(clash["ok"])
+        self.assertIn("exists", clash["message"])
+        self.assertEqual(self.call("files.read", {"path": "/workspace/n.txt"})["data"], "one")
+        self.assertTrue(self.call("files.write", {"path": "/workspace/n.txt", "content": "two", "overwrite": True})["ok"])
+        self.assertEqual(self.call("files.read", {"path": "n.txt"})["data"], "two")  # a relative path is the same file
+
+    def test_a_long_file_is_cut_with_a_trailer_that_says_where_to_continue(self):
+        self.call("files.write", {"path": "/workspace/long.txt", "content": "aaaa\nbbbb\ncccc\ndddd\n"})
+        self.fake.read_budget = 10
+        first = self.call("files.read", {"path": "/workspace/long.txt"})["data"]
+        self.assertEqual(first, "aaaa\nbbbb\n\n\n[truncated at 10-byte limit; continue with start_line=3]")
+        rest = self.call("files.read", {"path": "/workspace/long.txt", "start_line": 3})["data"]
+        self.assertEqual(rest, "cccc\ndddd\n")
+        self.assertEqual(self.call("files.read", {"path": "/workspace/nope.txt"})["message"], "no such file: /workspace/nope.txt")
+
+    def test_folders_are_made_moved_copied_and_deleted(self):
+        self.call("files.write", {"path": "/workspace/d/f.txt", "content": "f"})
+        self.assertTrue(self.call("files.copy", {"source": "/workspace/d", "destination": "/workspace/d2"})["ok"])
+        self.assertTrue(self.call("files.move", {"source": "/workspace/d2/f.txt", "destination": "/workspace/g.txt"})["ok"])
+        clash = self.call("files.copy", {"source": "/workspace/g.txt", "destination": "/workspace/d/f.txt"})
+        self.assertIn("exists", clash["message"])
+        self.assertTrue(self.call("files.copy", {"source": "/workspace/g.txt", "destination": "/workspace/d/f.txt",
+                                                 "overwrite": True})["ok"])
+        kept = self.call("files.delete", {"path": "/workspace/d"})
+        self.assertEqual((kept["ok"], "recursive" in kept["message"]), (False, True))
+        self.assertTrue(self.call("files.delete", {"path": "/workspace/d", "recursive": True})["ok"])
+        names = self.call("files.ls", {})["data"].splitlines()[1:]
+        self.assertEqual(names, ["[DIR]  d2/", "[FILE] g.txt"])
+
+    def test_files_are_found_by_name_and_by_content(self):
+        self.call("files.write", {"path": "/workspace/src/app.py", "content": "import os\nprint(1)\n"})
+        self.call("files.write", {"path": "/workspace/src/notes.md", "content": "Print later\n"})
+        found = self.call("files.find", {"pattern": "*.py", "path": "/workspace"})["data"]
+        self.assertEqual(found, "/workspace/src/app.py")
+        self.assertEqual(self.call("files.find", {"pattern": "*.zip"})["data"], "no matches")
+        hits = self.call("files.grep", {"pattern": "print", "path": "/workspace"})["data"].splitlines()
+        self.assertEqual(hits, ["/workspace/src/app.py:2: print(1)", "/workspace/src/notes.md:1: Print later"])
+        exact = self.call("files.grep", {"pattern": "print", "case_sensitive": True, "file_glob": "*.py"})["data"]
+        self.assertEqual(exact, "/workspace/src/app.py:2: print(1)")
+        self.assertIn("bad regular expression", self.call("files.grep", {"pattern": "(", "regex": True})["message"])
+        self.assertEqual(self.call("files.grep", {"pattern": ""})["exit_code"], 2)
+
+    def test_a_file_can_be_inspected(self):
+        self.call("files.write", {"path": "/workspace/i.txt", "content": "abc"})
+        info = json.loads(self.call("files.stat", {"path": "/workspace/i.txt", "include_hash": True})["data"])
+        self.assertEqual((info["type"], info["size"]), ("file", 3))
+        self.assertEqual(info["sha256"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    def test_a_file_is_transferred_between_sandboxes_and_the_host_is_refused(self):
+        self.call("files.write", {"path": "/workspace/t.txt", "content": "payload"})
+        done = self.call("files.transfer", {"source_path": "/workspace/t.txt", "destination_path": "/workspace/t2.txt",
+                                            "source_sandbox": "work", "destination_sandbox": "old"})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(self.fake.files[("old", "/workspace/t2.txt")], "payload")
+        again = self.call("files.transfer", {"source_path": "/workspace/t.txt", "destination_path": "/workspace/t2.txt",
+                                             "source_sandbox": "work", "destination_sandbox": "old"})
+        self.assertIn("exists", again["message"])
+        host = self.call("files.transfer", {"source_path": "/workspace/t.txt", "destination_path": "/x", "destination_sandbox": "host"})
+        self.assertIn("not enabled", host["message"])
+
+    def test_every_call_names_the_sandbox_the_page_chose(self):
+        self.call("files.ls", {"sandbox": "old", "details": True})
+        self.assertEqual(self.fake.inner[-1]["arguments"]["sandbox"], "old")
+        self.assertEqual(self.fake.inner[-1]["arguments"]["details"], True)
+
+
 class TestApprovals(WebCase):
     def run_in_background(self, op: str, args: dict[str, Any]) -> dict:
         out: dict[str, Any] = {}
