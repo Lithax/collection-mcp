@@ -127,22 +127,88 @@ export function grantProblem(text) {
   return '';
 }
 
-/** What a grants field may suggest: everything, the admin API, then each server as `server.*` and each of its tools. */
-export function grantOptions(catalog) {
-  const out = [
-    { value: '*', group: 'Everything', hint: 'every server and every tool' },
-    { value: 'admin.*', group: 'Everything', hint: 'the admin API' },
-  ];
-  for (const s of Array.isArray(catalog) ? catalog : []) {
-    out.push({ value: `${s.name}.*`, group: s.name, hint: `all tools of ${s.name}` });
-    for (const t of s.tools ?? []) out.push({ value: `${s.name}.${t.name}`, group: s.name, hint: t.description || '' });
+const ADMIN_GRANTS = [
+  { value: 'admin.*', group: 'Admin API (--use admin)', hint: 'read & write identities, profiles, tokens, config, logs' },
+  { value: 'admin.read', group: 'Admin API (--use admin)', hint: 'read-only admin API (status, logs, config)' },
+  { value: 'admin.write', group: 'Admin API (--use admin)', hint: 'edit identities, tokens, settings, servers' },
+];
+const EVENTS_GRANTS = [
+  { value: 'events.*', group: 'Events stream (--use events)', hint: 'all event stream actions' },
+  { value: 'events.read', group: 'Events stream (--use events)', hint: 'subscribe to /events refresh stream' },
+];
+const NOTICE_GRANTS = [
+  { value: 'notice.*', group: 'Notices (--use notice)', hint: 'all notice actions' },
+  { value: 'notice.push', group: 'Notices (--use notice)', hint: 'push notices via POST /notice' },
+];
+
+/** What a grants field may suggest, scoped to a token `use` ('mcp', 'admin', 'events', 'notice') or 'all' (identities/connections).
+ *  Router MCP tools (open, list_servers, describe, call, expose, hide, restart_server, read_skill) have no `router.*` grant:
+ *  they are always available to `mcp` tokens and scoped by upstream server grants. */
+export function grantOptions(catalog, { scope = 'all' } = {}) {
+  const out = [];
+  const mcpTools = () => {
+    out.push({ value: '*', group: 'MCP tools (all servers)', hint: 'every upstream server and tool' });
+    for (const s of Array.isArray(catalog) ? catalog : []) {
+      out.push({ value: `${s.name}.*`, group: s.name, hint: `all tools of ${s.name}` });
+      for (const t of s.tools ?? []) out.push({ value: `${s.name}.${t.name}`, group: s.name, hint: t.description || '' });
+    }
+  };
+  if (scope === 'admin') {
+    out.push(...ADMIN_GRANTS);
+    return out;
   }
+  if (scope === 'events') {
+    out.push(...EVENTS_GRANTS);
+    return out;
+  }
+  if (scope === 'notice') {
+    out.push(...NOTICE_GRANTS);
+    return out;
+  }
+  if (scope === 'mcp') {
+    mcpTools();
+    return out;
+  }
+  mcpTools();
+  out.push(...ADMIN_GRANTS, ...EVENTS_GRANTS, ...NOTICE_GRANTS);
   return out;
 }
 
+/** Plain-language explanation shown under grant pickers so `admin.*` and router tools are never confused. */
+export function grantScopeNote(scope = 'all') {
+  if (scope === 'admin') {
+    return 'admin.* applies only to the Admin REST API (/admin/*). It cannot call MCP tools.';
+  }
+  if (scope === 'events') {
+    return 'events.read lets this token subscribe to the /events refresh stream only.';
+  }
+  if (scope === 'notice') {
+    return 'notice.push lets this token push status notices via POST /notice only.';
+  }
+  if (scope === 'mcp') {
+    return 'Router tools (open, list_servers, describe, call, expose, hide, restart_server, read_skill) need no router.* grant — they are always available to mcp tokens and filtered by these upstream server grants. admin.* has no effect on mcp tokens.';
+  }
+  return 'Router tools (open, list_servers, describe, call, etc.) are always available to mcp tokens and filtered by upstream server grants. admin.*, events.*, and notice.* apply only to tokens issued with that matching use.';
+}
+
+/** Warn when selected grants look meant for a different token `use` (e.g. admin.* on an mcp token). */
+export function grantMismatches(grants, use) {
+  const list = Array.isArray(grants) ? grants : [];
+  const special = new Set(['admin', 'events', 'notice']);
+  const bad = [];
+  for (const g of list) {
+    const body = String(g).startsWith('-') ? String(g).slice(1) : String(g);
+    const prefix = body.split('.', 1)[0];
+    if (use === 'mcp' && special.has(prefix)) bad.push(g);
+    else if (special.has(use) && prefix !== use && prefix !== '*') bad.push(g);
+  }
+  return bad;
+}
+
 /** What an expose list may suggest: each server as `server.*` and each of its tools. A profile only lists tools, so no `*`, no
- *  admin API and no Deny (a profile never takes anything away: that is what grants are for). */
-export const exposeOptions = (catalog) => grantOptions(catalog).filter((o) => o.group !== 'Everything');
+ *  admin/events/notice scopes and no Deny (a profile never takes anything away: that is what grants are for). */
+export const exposeOptions = (catalog) =>
+  grantOptions(catalog, { scope: 'mcp' }).filter((o) => o.group !== 'MCP tools (all servers)');
 
 /** Every tool of the catalog as `server.tool`: the choices for what a short name stands for. */
 export function toolTargets(catalog) {

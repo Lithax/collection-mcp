@@ -302,7 +302,7 @@ class IssuedToken:
 # -- configured servers and router profiles (the admin API) ------------------------------------------------
 @dataclass(frozen=True)
 class ConfiguredServer:
-    """A server as servers.json describes it (admin API). ServerInfo is what one caller may see; this is the config."""
+    """A server as servers.json describes it (admin API), plus runtime health/session details when the router sends them."""
 
     name: str
     transport: str = ""
@@ -310,12 +310,56 @@ class ConfiguredServer:
     disabled: bool = False
     notices: bool = False
     skills: bool = False
+    connected: bool | None = None
+    session_count: int = 0
+    sessions: tuple[dict[str, Any], ...] = ()
+    sessions_mode: str = ""
+    catalog_loaded: bool = False
+    tool_count: int | None = None
+    managed: bool = False
+    managed_status: str | None = None
+    autostart: bool = False
+    endpoint: str = ""
+    allow_tools: tuple[str, ...] | None = None
+    deny_tools: tuple[str, ...] = ()
+    last_error: str | None = None
+    last_error_at: int | None = None
+    last_ok_at: int | None = None
+    last_latency_ms: int | None = None
 
     @classmethod
     def from_dict(cls, name: str, d: Any) -> "ConfiguredServer":
         d = d if isinstance(d, dict) else {}
-        return cls(name=name, transport=str(d.get("transport") or ""), description=str(d.get("description") or ""),
-                   disabled=bool(d.get("disabled")), notices=bool(d.get("notices")), skills=bool(d.get("skills")))
+        def opt_int(key: str) -> int | None:
+            v = d.get(key)
+            return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        raw_sessions = d.get("sessions")
+        sessions = tuple(s for s in raw_sessions if isinstance(s, dict)) if isinstance(raw_sessions, list) else ()
+        allow = d.get("allow_tools")
+        return cls(
+            name=name,
+            transport=str(d.get("transport") or ""),
+            description=str(d.get("description") or ""),
+            disabled=bool(d.get("disabled")),
+            notices=bool(d.get("notices")),
+            skills=bool(d.get("skills")),
+            connected=bool(d["connected"]) if isinstance(d.get("connected"), bool) else None,
+            session_count=int(d["session_count"]) if isinstance(d.get("session_count"), int) else len(sessions),
+            sessions=sessions,
+            sessions_mode=str(d.get("sessions_mode") or ""),
+            catalog_loaded=bool(d.get("catalog_loaded")),
+            tool_count=opt_int("tool_count"),
+            managed=bool(d.get("managed")),
+            managed_status=str(d["managed_status"]) if d.get("managed_status") else None,
+            autostart=bool(d.get("autostart")),
+            endpoint=str(d.get("endpoint") or ""),
+            allow_tools=tuple(str(x) for x in allow) if isinstance(allow, list) else None,
+            deny_tools=tuple(str(x) for x in _tuple(d.get("deny_tools"))),
+            last_error=str(d["last_error"]) if d.get("last_error") else None,
+            last_error_at=opt_int("last_error_at"),
+            last_ok_at=opt_int("last_ok_at"),
+            last_latency_ms=opt_int("last_latency_ms"),
+        )
 
 
 @dataclass(frozen=True)
@@ -447,3 +491,121 @@ class CatalogServer:
         err = d.get("error")
         return cls(name=name, description=str(d.get("description") or ""), disabled=bool(d.get("disabled")),
                    loaded=bool(d.get("loaded")), tools=tools, error=str(err) if err else None)
+
+
+# -- live logs, server config editing, and server actions (the admin API) ----------------------------------
+
+@dataclass(frozen=True)
+class LogEntry:
+    seq: int = 0
+    ts: str = ""
+    level: str = "info"
+    source: str = "router"
+    message: str = ""
+    target: str | None = None
+    chat: str | None = None
+    args: str | None = None
+    result: str | None = None
+    ms: int | None = None
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "LogEntry":
+        d = d if isinstance(d, dict) else {}
+        ms = d.get("ms")
+        return cls(
+            seq=int(d["seq"]) if isinstance(d.get("seq"), int) else 0,
+            ts=str(d.get("ts") or ""),
+            level=str(d.get("level") or "info"),
+            source=str(d.get("source") or "router"),
+            message=str(d.get("message") or ""),
+            target=str(d["target"]) if d.get("target") is not None else None,
+            chat=str(d["chat"]) if d.get("chat") is not None else None,
+            args=str(d["args"]) if d.get("args") is not None else None,
+            result=str(d["result"]) if d.get("result") is not None else None,
+            ms=int(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None,
+        )
+
+
+@dataclass(frozen=True)
+class LogPage:
+    entries: tuple[LogEntry, ...] = ()
+    seq: int = 0
+    total: int = 0
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "LogPage":
+        d = d if isinstance(d, dict) else {}
+        raw = d.get("entries")
+        entries = tuple(LogEntry.from_dict(x) for x in raw if isinstance(x, dict)) if isinstance(raw, list) else ()
+        return cls(
+            entries=entries,
+            seq=int(d["seq"]) if isinstance(d.get("seq"), int) else 0,
+            total=int(d["total"]) if isinstance(d.get("total"), int) else len(entries),
+        )
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    name: str
+    config: dict[str, Any] = field(default_factory=dict)
+    masked_headers: tuple[str, ...] = ()
+    masked_env: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, name: str, d: Any) -> "ServerConfig":
+        d = d if isinstance(d, dict) else {}
+        cfg = d.get("config")
+        return cls(
+            name=str(d.get("name") or name),
+            config=dict(cfg) if isinstance(cfg, dict) else {},
+            masked_headers=tuple(str(x) for x in _tuple(d.get("masked_headers"))),
+            masked_env=tuple(str(x) for x in _tuple(d.get("masked_env"))),
+        )
+
+
+@dataclass(frozen=True)
+class ServerLog:
+    server: str
+    exists: bool = False
+    lines: tuple[str, ...] = ()
+    truncated: bool = False
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, server: str, d: Any) -> "ServerLog":
+        d = d if isinstance(d, dict) else {}
+        err = d.get("error")
+        return cls(
+            server=str(d.get("server") or server),
+            exists=bool(d.get("exists")),
+            lines=tuple(str(x) for x in _tuple(d.get("lines"))),
+            truncated=bool(d.get("truncated")),
+            error=str(err) if err else None,
+        )
+
+
+@dataclass(frozen=True)
+class ServerActionResult:
+    server: str
+    action: str
+    ok: bool = True
+    message: str = ""
+    tool_count: int | None = None
+    latency_ms: int | None = None
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, server: str, action: str, d: Any) -> "ServerActionResult":
+        d = d if isinstance(d, dict) else {}
+        tc = d.get("tool_count")
+        lm = d.get("latency_ms")
+        err = d.get("error")
+        return cls(
+            server=str(d.get("server") or server),
+            action=str(d.get("action") or action),
+            ok=bool(d.get("ok", True)),
+            message=str(d.get("message") or ""),
+            tool_count=int(tc) if isinstance(tc, (int, float)) and not isinstance(tc, bool) else None,
+            latency_ms=int(lm) if isinstance(lm, (int, float)) and not isinstance(lm, bool) else None,
+            error=str(err) if err else None,
+        )

@@ -225,5 +225,5 @@
   {options}
   onsaved={changed}
 />
-<TokenDialog bind:open={tokenDialog.open} identity={tokenDialog.identity} connection={tokenDialog.connection} {options} onissued={() => onchanged()} />
+<TokenDialog bind:open={tokenDialog.open} identity={tokenDialog.identity} connection={tokenDialog.connection} {catalog} {options} onissued={() => onchanged()} />
 <ConfirmDialog bind:open={confirm.open} title={confirm.title} body={confirm.body} confirm={confirm.label} busy={confirm.busy} onconfirm={confirmed} />

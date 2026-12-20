@@ -8,7 +8,7 @@
   import GrantsPicker from '../pick/GrantsPicker.svelte';
   import Result from '../Result.svelte';
   import { run } from '../../lib/state.svelte.js';
-  import { listText, nameProblem, splitList } from '../../lib/admin.js';
+  import { grantScopeNote, listText, nameProblem, splitList } from '../../lib/admin.js';
 
   let { open = $bindable(false), identity = null, options = [], onsaved = () => {} } = $props();
 
@@ -75,6 +75,7 @@
       <div>
         <span class="label" id="identity-grants-label">Grants</span>
         <GrantsPicker bind:value={grants} {options} empty="No grants: this identity may do nothing." />
+        <p class="hint mt-1 break-words">{grantScopeNote('all')}</p>
       </div>
       <label class="flex items-center gap-2">
         <Switch bind:checked={disabled} aria-label="Disabled" />

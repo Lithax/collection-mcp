@@ -15,6 +15,7 @@ import queue
 import socketserver
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -113,6 +114,54 @@ class FakeRouter:
         }
         self.catalog_queries: list[str] = []  # the query string of every GET /admin/catalog
         self.settings_set: dict[str, int] = {}  # what PUT /admin/settings stored (the rest is the default)
+        self.server_configs: dict[str, dict[str, Any]] = {
+            "sandbox": {
+                "url": "http://127.0.0.1:9001/mcp",
+                "description": "Sandboxes",
+                "sessions": "shared",
+                "skills": True,
+                "headers": {"Authorization": "Bearer secret-token"},
+            },
+            "broken": {
+                "path": "/home/user/mcp/broken",
+                "entry": "server.py",
+                "url": "http://127.0.0.1:9010/mcp",
+                "description": "Managed demo server with a startup issue",
+                "deny_tools": ["delete_*"],
+            },
+            "files": {
+                "command": "npx",
+                "args": ["-y", "@example/files"],
+                "disabled": True,
+            },
+        }
+        self.server_runtime: dict[str, dict[str, Any]] = {
+            "sandbox": {
+                "connected": True,
+                "session_count": 1,
+                "sessions": [{"identity": "owner", "connection": "claude", "chat_scoped": False, "idle_seconds": 12, "active": 0}],
+                "catalog_loaded": True,
+                "tool_count": 18,
+                "last_ok_at": int(time.time()) - 45,
+                "last_latency_ms": 42,
+            },
+            "broken": {
+                "connected": False,
+                "session_count": 0,
+                "sessions": [],
+                "catalog_loaded": False,
+                "tool_count": None,
+                "managed_status": "not started: exited with code 1 before listening",
+                "last_error": "ConnectionRefusedError: port 9010 refused connection",
+                "last_error_at": int(time.time()) - 120,
+            },
+        }
+        self.log_entries: list[dict[str, Any]] = [
+            {"seq": 1, "ts": "2026-12-20T12:00:00Z", "source": "router", "level": "info", "message": "connected to 'sandbox'"},
+            {"seq": 2, "ts": "2026-12-20T12:00:04Z", "source": "call", "level": "info", "target": "sandbox.sandbox_list", "chat": "owner/claude", "args": "-", "result": "ok", "ms": 42, "message": "2026-12-20T12:00:04Z | owner/claude | sandbox.sandbox_list | - | ok | 42ms"},
+            {"seq": 3, "ts": "2026-12-20T12:00:09Z", "source": "call", "level": "warn", "target": "sandbox.run_command", "chat": "owner/claude", "args": "command=\"ls /nope\"", "result": "exit 2", "ms": 19, "message": "2026-12-20T12:00:09Z | owner/claude | sandbox.run_command | command=\"ls /nope\" | exit 2 | 19ms"},
+            {"seq": 4, "ts": "2026-12-20T12:00:15Z", "source": "router", "level": "error", "message": "'broken' not started: exited with code 1 before listening (see broken.log)"},
+        ]
         self.slow_seconds = 0.0  # a `slow` tool call sleeps this long
         self._pending: dict[int, queue.Queue] = {}
         self._elicit_id = 1000
@@ -748,20 +797,121 @@ class FakeRouter:
         elif kind == "catalog" and method == "GET" and len(parts) == 2:
             self.catalog_queries.append(getattr(h, "query", ""))
             status, payload = 200, {"servers": self._catalog_view("load=1" in getattr(h, "query", ""))}
-        elif kind == "servers" and method == "GET":
-            if len(parts) == 2:
-                status, payload = 200, {"servers": {
-                    "sandbox": {"transport": "http", "description": "Sandboxes", "disabled": False, "notices": False,
-                                "skills": True},
-                    "files": {"transport": "stdio", "description": "", "disabled": True, "notices": False,
-                              "skills": False}}}
-            elif len(parts) == 4 and parts[3] == "manifest":
+        elif kind == "logs" and method == "GET" and len(parts) == 2:
+            qs = urllib.parse.parse_qs(getattr(h, "query", ""))
+            after = int((qs.get("after") or ["0"])[0] or 0)
+            src = (qs.get("source") or [""])[0]
+            lvl = (qs.get("level") or [""])[0]
+            srv = (qs.get("server") or [""])[0].lower()
+            q = (qs.get("q") or [""])[0].lower()
+            rows = []
+            for item in self.log_entries:
+                if item["seq"] <= after:
+                    continue
+                if src and src != "all" and item["source"] != src:
+                    continue
+                if lvl and lvl != "all" and item["level"] != lvl:
+                    continue
+                if srv and not (str(item.get("target") or "").lower().startswith(srv + ".") or f"'{srv}'" in item["message"].lower()):
+                    continue
+                if q and q not in " ".join(str(v) for v in item.values()).lower():
+                    continue
+                rows.append(item)
+            latest = self.log_entries[-1]["seq"] if self.log_entries else 0
+            status, payload = 200, {"entries": rows, "seq": latest, "total": len(self.log_entries)}
+        elif kind == "servers":
+            if method == "GET" and len(parts) == 2:
+                out = {}
+                for name, cfg in sorted(self.server_configs.items()):
+                    rt = self.server_runtime.get(name, {})
+                    managed = "path" in cfg
+                    out[name] = {
+                        "transport": str(cfg.get("transport") or "http") if "url" in cfg else "stdio",
+                        "description": cfg.get("description", ""),
+                        "disabled": bool(cfg.get("disabled")),
+                        "notices": bool(cfg.get("notices")),
+                        "skills": bool(cfg.get("skills")),
+                        "connected": bool(rt.get("connected", False)),
+                        "session_count": int(rt.get("session_count", 0)),
+                        "sessions": list(rt.get("sessions", [])),
+                        "sessions_mode": str(cfg.get("sessions") or "auto") if "url" in cfg else "stdio",
+                        "catalog_loaded": bool(rt.get("catalog_loaded", False)),
+                        "tool_count": rt.get("tool_count"),
+                        "managed": managed,
+                        "managed_status": rt.get("managed_status"),
+                        "autostart": bool(cfg.get("autostart")),
+                        "endpoint": cfg.get("url") or cfg.get("path") or cfg.get("command") or "",
+                        "allow_tools": cfg.get("allow_tools"),
+                        "deny_tools": cfg.get("deny_tools", []),
+                        "last_error": rt.get("last_error"),
+                        "last_error_at": rt.get("last_error_at"),
+                        "last_ok_at": rt.get("last_ok_at"),
+                        "last_latency_ms": rt.get("last_latency_ms"),
+                    }
+                status, payload = 200, {"servers": out}
+            elif method == "GET" and len(parts) == 4 and parts[3] == "manifest":
                 if parts[2] == "sandbox":
                     status, payload = 200, {"server": "sandbox", "manifest": {"name": "sandbox"}}
                 elif parts[2] == "files":
                     status, payload = 200, {"server": "files", "manifest": None, "note": "stdio server has no manifest URL"}
                 else:
                     status, payload = 404, {"error": f"unknown server '{parts[2]}'"}
+            elif method == "GET" and len(parts) == 4 and parts[3] == "config":
+                cfg = self.server_configs.get(parts[2])
+                if cfg is None:
+                    status, payload = 404, {"error": f"unknown server '{parts[2]}'"}
+                else:
+                    masked = dict(cfg)
+                    masked_headers = []
+                    if isinstance(cfg.get("headers"), dict):
+                        masked["headers"] = {}
+                        for hk, hv in cfg["headers"].items():
+                            if "auth" in hk.lower() or "token" in hk.lower():
+                                masked["headers"][hk] = "••••••"
+                                masked_headers.append(hk)
+                            else:
+                                masked["headers"][hk] = hv
+                    status, payload = 200, {"name": parts[2], "config": masked, "masked_headers": masked_headers, "masked_env": []}
+            elif method == "PUT" and len(parts) == 3:
+                entry = body.get("config") if isinstance(body.get("config"), dict) else body
+                if not isinstance(entry, dict) or not (entry.get("url") or entry.get("command") or entry.get("path")):
+                    status, payload = 400, {"error": "configure either a URL, command, or path"}
+                else:
+                    self.server_configs[parts[2]] = dict(entry)
+                    status, payload = 200, {"name": parts[2], "config": dict(entry), "masked_headers": [], "masked_env": []}
+            elif method == "DELETE" and len(parts) == 3:
+                if self.server_configs.pop(parts[2], None) is None:
+                    status, payload = 404, {"error": f"unknown server '{parts[2]}'"}
+                else:
+                    self.server_runtime.pop(parts[2], None)
+                    status, payload = 200, {"deleted": parts[2]}
+            elif method == "POST" and len(parts) == 4 and parts[3] == "action":
+                cfg = self.server_configs.get(parts[2])
+                act = str(body.get("action") or "")
+                if cfg is None:
+                    status, payload = 404, {"error": f"unknown server '{parts[2]}'"}
+                elif act == "probe":
+                    if parts[2] == "broken":
+                        status, payload = 200, {"server": parts[2], "action": act, "ok": False, "message": "'broken' failed to respond", "error": "ConnectionRefusedError: port 9010", "latency_ms": 15}
+                    else:
+                        status, payload = 200, {"server": parts[2], "action": act, "ok": True, "message": f"'{parts[2]}' responded with 18 tool(s) in 33ms", "tool_count": 18, "latency_ms": 33}
+                elif act == "disable":
+                    cfg["disabled"] = True
+                    status, payload = 200, {"server": parts[2], "action": act, "ok": True, "message": f"Disabled '{parts[2]}'"}
+                elif act == "enable":
+                    cfg.pop("disabled", None)
+                    status, payload = 200, {"server": parts[2], "action": act, "ok": True, "message": f"Enabled '{parts[2]}'"}
+                elif act in ("restart", "stop"):
+                    status, payload = 200, {"server": parts[2], "action": act, "ok": True, "message": f"{act.title()}ed '{parts[2]}'"}
+                else:
+                    status, payload = 400, {"error": f"unknown action '{act}'"}
+            elif method == "GET" and len(parts) == 4 and parts[3] == "log":
+                if parts[2] not in self.server_configs:
+                    status, payload = 404, {"error": f"unknown server '{parts[2]}'"}
+                elif parts[2] == "broken":
+                    status, payload = 200, {"server": "broken", "exists": True, "lines": ["starting server.py", "Traceback: ModuleNotFoundError: No module named 'missing_dep'"], "truncated": False}
+                else:
+                    status, payload = 200, {"server": parts[2], "exists": False, "lines": [], "truncated": False}
         if payload is None:
             return self._plain(h, 404, "Not Found")  # no such route: Starlette's own plain-text 404
         self._json(h, status, payload)

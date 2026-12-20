@@ -17,8 +17,8 @@ from typing import Any, Callable
 from .. import __version__
 from ..errors import AuthError, CtlError, RemoteError, TransportError
 from .mcp_http import make_opener
-from .types import (CatalogServer, ConfiguredServer, Connection, ConnectionNode, Identity, IssuedToken, Profile,
-                    Setting, TokenRecord)
+from .types import (CatalogServer, ConfiguredServer, Connection, ConnectionNode, Identity, IssuedToken, LogPage,
+                    Profile, ServerActionResult, ServerConfig, ServerLog, Setting, TokenRecord)
 
 Debug = Callable[[str], None]
 
@@ -120,11 +120,38 @@ class AdminGateway:
         restart = reply.get("restart_needed")
         return listed, [str(k) for k in restart] if isinstance(restart, list) else []
 
+    # -- live logs -------------------------------------------------------------------------------
+    def logs(self, *, after: int = 0, limit: int = 200, source: str | None = None, level: str | None = None,
+             q: str | None = None, server: str | None = None) -> LogPage:
+        params: dict[str, Any] = {"after": int(after), "limit": int(limit)}
+        for k, v in (("source", source), ("level", level), ("q", q), ("server", server)):
+            if v:
+                params[k] = v
+        qs = urllib.parse.urlencode(params)
+        return LogPage.from_dict(self._send("GET", f"/admin/logs?{qs}"))
+
     # -- servers and keys ------------------------------------------------------------------------
     def servers(self) -> list[ConfiguredServer]:
         """The servers in servers.json (the router answers with an object keyed by name)."""
         data = self._object(self._send("GET", "/admin/servers"), "servers", dict)
         return [ConfiguredServer.from_dict(name, d) for name, d in sorted(data.items())]
+
+    def server_config(self, server: str) -> ServerConfig:
+        return ServerConfig.from_dict(server, self._send("GET", f"/admin/servers/{_seg(server)}/config"))
+
+    def set_server(self, server: str, config: dict[str, Any]) -> ServerConfig:
+        return ServerConfig.from_dict(server, self._send("PUT", f"/admin/servers/{_seg(server)}", {"config": config}))
+
+    def remove_server(self, server: str) -> str:
+        return str(self._send("DELETE", f"/admin/servers/{_seg(server)}").get("deleted", server))
+
+    def server_action(self, server: str, action: str) -> ServerActionResult:
+        reply = self._send("POST", f"/admin/servers/{_seg(server)}/action", {"action": action})
+        return ServerActionResult.from_dict(server, action, reply)
+
+    def server_log(self, server: str, *, lines: int = 200) -> ServerLog:
+        qs = urllib.parse.urlencode({"lines": int(lines)})
+        return ServerLog.from_dict(server, self._send("GET", f"/admin/servers/{_seg(server)}/log?{qs}"))
 
     def catalog(self, *, load: bool = False) -> list[CatalogServer]:
         """Every configured server with the tools it offers. With `load` the router reads servers it has not read yet

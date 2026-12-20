@@ -204,10 +204,47 @@ class Admin(Controller):
                      f"{'them' if many else 'it'} to apply.",)
         return Result.success("settings", saved, message=f"saved {', '.join(body)}", notes=notes)
 
+    # -- live logs
+    def logs(self, after: int = 0, limit: int = 200, source: str | None = None, level: str | None = None,
+             q: str | None = None, server: str | None = None) -> Result:
+        return Result.success("logs", self.ctx.admin.logs(
+            after=after, limit=limit, source=source, level=level, q=q, server=server))
+
     # -- servers and keys
     def servers(self) -> Result:
         """The servers as servers.json configures them (the router's `servers` shows what one caller may reach)."""
         return Result.success("configured", self.ctx.admin.servers())
+
+    def server_config(self, server: str) -> Result:
+        _need(server, "server name")
+        return Result.success("server_config", self.ctx.admin.server_config(server))
+
+    def set_server(self, server: str, config: dict[str, Any]) -> Result:
+        _need(server, "server name")
+        if not isinstance(config, dict):
+            raise UsageError("server config must be an object")
+        saved = self.ctx.admin.set_server(server, config)
+        return Result.success("server_config", saved, message=f"saved server {saved.name}")
+
+    def remove_server(self, server: str) -> Result:
+        _need(server, "server name")
+        deleted = self.ctx.admin.remove_server(server)
+        return Result.success("deleted", {"deleted": deleted}, message=f"removed server {deleted}")
+
+    def server_action(self, server: str, action: str) -> Result:
+        _need(server, "server name")
+        _need(action, "action")
+        act = action.strip().lower()
+        if act not in ("restart", "stop", "probe", "enable", "disable"):
+            raise UsageError(f"unknown action {action!r}", hint="use: restart, stop, probe, enable, disable")
+        out = self.ctx.admin.server_action(server, act)
+        if not out.ok:
+            return Result.success("server_action", out, message=out.error or out.message)
+        return Result.success("server_action", out, message=out.message)
+
+    def server_log(self, server: str, lines: int = 200) -> Result:
+        _need(server, "server name")
+        return Result.success("server_log", self.ctx.admin.server_log(server, lines=lines))
 
     def manifest(self, server: str) -> Result:
         """A server's manifest document. A server without one (stdio) is a normal answer, said in words."""

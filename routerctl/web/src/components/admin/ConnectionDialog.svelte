@@ -9,7 +9,7 @@
   import Pick from '../pick/Pick.svelte';
   import Result from '../Result.svelte';
   import { run } from '../../lib/state.svelte.js';
-  import { nameProblem, narrowing } from '../../lib/admin.js';
+  import { grantScopeNote, nameProblem, narrowing } from '../../lib/admin.js';
 
   let { open = $bindable(false), identity = '', connection = null, profiles = [], options = [], onsaved = () => {} } = $props();
 
@@ -116,6 +116,7 @@
         <div>
           <span class="label">Only these grants</span>
           <GrantsPicker bind:value={grants} {options} empty="Add the grants this connection may use." />
+          <p class="hint mt-1 break-words">{grantScopeNote('all')}</p>
         </div>
       {/if}
       <label class="flex items-center gap-2">

@@ -134,8 +134,10 @@ test('only what was typed and differs is sent; default resets only what is set',
 import {
   agoText,
   connectionKind,
+  grantMismatches,
   grantOptions,
   grantProblem,
+  grantScopeNote,
   identityLine,
   isDeny,
   serverOptions,
@@ -161,11 +163,29 @@ test('a typed grant is checked the way the router checks it', () => {
   assert.equal(isDeny('sandbox.*'), false);
 });
 
-test('the grants field suggests everything, then every server and tool of the catalog', () => {
-  const values = grantOptions(CATALOG).map((o) => o.value);
-  assert.deepEqual(values, ['*', 'admin.*', 'sandbox.*', 'sandbox.run_command', 'sandbox.sandbox_list', 'github.*', 'old.*']);
-  assert.equal(grantOptions(CATALOG).find((o) => o.value === 'sandbox.run_command').group, 'sandbox');
-  assert.deepEqual(grantOptions(null).map((o) => o.value), ['*', 'admin.*']);
+test('the grants field separates mcp tools from admin/events/notice scopes', () => {
+  const all = grantOptions(CATALOG);
+  assert.deepEqual(all.map((o) => o.value), [
+    '*',
+    'sandbox.*', 'sandbox.run_command', 'sandbox.sandbox_list',
+    'github.*', 'old.*',
+    'admin.*', 'admin.read', 'admin.write',
+    'events.*', 'events.read',
+    'notice.*', 'notice.push',
+  ]);
+  assert.equal(all.find((o) => o.value === 'sandbox.run_command').group, 'sandbox');
+  assert.equal(all.find((o) => o.value === 'admin.*').group, 'Admin API (--use admin)');
+  assert.deepEqual(grantOptions(CATALOG, { scope: 'mcp' }).map((o) => o.value), [
+    '*', 'sandbox.*', 'sandbox.run_command', 'sandbox.sandbox_list', 'github.*', 'old.*',
+  ]);
+  assert.deepEqual(grantOptions(CATALOG, { scope: 'admin' }).map((o) => o.value), ['admin.*', 'admin.read', 'admin.write']);
+  assert.deepEqual(grantOptions(CATALOG, { scope: 'events' }).map((o) => o.value), ['events.*', 'events.read']);
+  assert.deepEqual(grantOptions(CATALOG, { scope: 'notice' }).map((o) => o.value), ['notice.*', 'notice.push']);
+  assert.match(grantScopeNote('mcp'), /router\.\*/i);
+  assert.match(grantScopeNote('admin'), /Admin REST API/);
+  assert.deepEqual(grantMismatches(['sandbox.*', 'admin.*'], 'mcp'), ['admin.*']);
+  assert.deepEqual(grantMismatches(['admin.read', 'sandbox.*'], 'admin'), ['sandbox.*']);
+  assert.deepEqual(grantMismatches(['*'], 'admin'), []);
 });
 
 test('servers and tools become the options of a choice', () => {

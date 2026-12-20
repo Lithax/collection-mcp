@@ -578,7 +578,7 @@ class TestAdmin(WithRouter):
         a = self.admin()
         servers = a.servers()
         self.assertEqual([(s.name, s.transport, s.disabled, s.skills) for s in servers],
-                         [("files", "stdio", True, False), ("sandbox", "http", False, True)])
+                         [("broken", "http", False, False), ("files", "stdio", True, False), ("sandbox", "http", False, True)])
         self.assertEqual(a.manifest("sandbox"), {"name": "sandbox"})
         self.assertIsNone(a.manifest("files"))
         with self.assertRaises(RemoteError):

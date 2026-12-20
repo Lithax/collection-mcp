@@ -10,9 +10,9 @@
   import Pick from '../pick/Pick.svelte';
   import Result from '../Result.svelte';
   import { run } from '../../lib/state.svelte.js';
-  import { LIFETIMES, parseDuration } from '../../lib/admin.js';
+  import { LIFETIMES, grantMismatches, grantOptions, grantScopeNote, parseDuration } from '../../lib/admin.js';
 
-  let { open = $bindable(false), identity = '', connection = '', options = [], onissued = () => {} } = $props();
+  let { open = $bindable(false), identity = '', connection = '', catalog = null, options = [], onissued = () => {} } = $props();
 
   const USES = [
     { value: 'mcp', label: 'mcp', hint: 'the router’s tools: sandboxes, files, servers' },
@@ -36,6 +36,9 @@
   let issuing = $state(false);
   let issued = $state(null); // { token, record, notes }: lives only in this component
   let copied = $state('');
+  const scopedOptions = $derived(catalog !== null ? grantOptions(catalog, { scope: use }) : options);
+  const scopeNote = $derived(grantScopeNote(use));
+  const mismatched = $derived(grantMismatches(grants, use));
 
   $effect(() => {
     if (!open) return;
@@ -132,7 +135,13 @@
         </div>
         <div>
           <span class="label">Only these grants</span>
-          <GrantsPicker bind:value={grants} {options} empty="No limit beyond what the identity and connection allow." />
+          <GrantsPicker bind:value={grants} options={scopedOptions} empty="No limit beyond what the identity and connection allow." />
+          <p class="hint mt-1 break-words">{scopeNote}</p>
+          {#if mismatched.length}
+            <p class="mt-1 text-xs text-amber-700 dark:text-amber-300 break-words" role="status">
+              Heads up: {mismatched.join(', ')} {mismatched.length === 1 ? 'does' : 'do'} not match use “{use}” and will have no effect.
+            </p>
+          {/if}
         </div>
         <div>
           <label class="label" for="token-label">Label</label>

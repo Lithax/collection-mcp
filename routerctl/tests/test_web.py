@@ -335,11 +335,28 @@ class TestAdminPage(WebCase):
         profile = self.call("admin.profiles", web=self.admin)["data"][0]
         self.assertEqual(set(profile), {"name", "expose", "exposable", "alias", "auto_expose", "alias_expose"})
         server = self.call("admin.servers", web=self.admin)["data"][0]
-        self.assertEqual(set(server), {"name", "transport", "description", "disabled", "notices", "skills"})
+        self.assertTrue({"name", "transport", "description", "disabled", "notices", "skills"}.issubset(set(server)))
+        self.assertTrue({"connected", "session_count", "sessions", "managed", "last_error", "endpoint"}.issubset(set(server)))
         key = self.call("admin.public_key", web=self.admin)
         self.assertEqual(key["kind"], "key")
         self.assertIn("BEGIN PUBLIC KEY", key["data"])
         self.assertEqual(self.call("admin.revocations", web=self.admin)["data"], [])
+
+    def test_logs_and_server_config_management_work_through_web_api(self):
+        logs = self.call("admin.logs", {"limit": 50}, web=self.admin)
+        self.assertTrue(logs["ok"], logs)
+        self.assertGreaterEqual(len(logs["data"]["entries"]), 1)
+        cfg = self.call("admin.server_config", {"server": "sandbox"}, web=self.admin)
+        self.assertTrue(cfg["ok"], cfg)
+        self.assertEqual(cfg["data"]["config"]["headers"]["Authorization"], "••••••")
+        saved = self.call("admin.set_server", {"server": "custom", "config": {"url": "http://127.0.0.1:9999/mcp"}}, web=self.admin)
+        self.assertTrue(saved["ok"], saved)
+        probed = self.call("admin.server_action", {"server": "custom", "action": "probe"}, web=self.admin)
+        self.assertTrue(probed["ok"] and probed["data"]["ok"], probed)
+        slog = self.call("admin.server_log", {"server": "broken"}, web=self.admin)
+        self.assertTrue(slog["ok"] and slog["data"]["exists"], slog)
+        deleted = self.call("admin.remove_server", {"server": "custom"}, web=self.admin)
+        self.assertTrue(deleted["ok"], deleted)
 
     def test_the_tree_the_page_draws_has_every_field_and_each_tokens_state(self):
         self.call("admin.issue_token", {"identity": "alice", "connection": "claude", "label": "x"}, web=self.admin)

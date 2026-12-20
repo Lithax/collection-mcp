@@ -98,7 +98,7 @@
     {:else if section === 'settings'}
       <Settings />
     {:else}
-      <Servers />
+      <Servers {catalog} />
     {/if}
   {/if}
 </div>
