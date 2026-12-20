@@ -885,6 +885,16 @@ class TestAdmin(RouterCase):
         self.assertEqual((doc["ok"], doc["kind"]), (True, "tree"))
         self.assertEqual([c["name"] for c in doc["data"][0]["connections"]], ["chatgpt", "claude"])
 
+    def test_a_connection_that_allows_nothing_says_so_and_one_that_does_not_narrow_says_nothing(self):
+        self.fake.identities["alice"]["connections"]["claude"]["grants"] = []
+        r = self.run_admin("admin", "tree")
+        self.assertEqual((r.code, r.err), (0, ""))
+        self.assertIn("`-- claude  (grants none (allows nothing); never seen signing in)", r.out)
+        self.assertIn("|-- chatgpt  (not stored; last seen", r.out)  # seen only: no grants word at all
+        self.assertNotIn("chatgpt  (not stored; grants", r.out)
+        listing = self.run_admin("admin", "identities")
+        self.assertIn("claude  (grants none (allows nothing))", listing.out)
+
     def test_a_router_that_predates_the_connections_route_is_told_in_a_note(self):
         self.fake.connections_route = False
         r = self.run_admin("admin", "tree")

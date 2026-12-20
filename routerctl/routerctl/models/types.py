@@ -225,15 +225,19 @@ class ToolInfo:
 # -- identities, tokens (the admin API) --------------------------------------------------------------------
 @dataclass(frozen=True)
 class Connection:
+    """`grants` is None when the connection does not narrow what its identity may do, and an empty tuple when it was set
+    to allow nothing: the router tells the two apart, so this does too."""
+
     name: str
-    grants: tuple[str, ...] = ()
+    grants: tuple[str, ...] | None = None
     profile: str | None = None
     disabled: bool = False
 
     @classmethod
     def from_dict(cls, name: str, d: dict[str, Any]) -> "Connection":
         profile = d.get("profile")
-        return cls(name=name, grants=tuple(str(g) for g in _tuple(d.get("grants"))),
+        grants = d.get("grants")
+        return cls(name=name, grants=tuple(str(g) for g in grants) if isinstance(grants, list) else None,
                    profile=str(profile) if profile else None, disabled=bool(d.get("disabled")))
 
 
@@ -379,7 +383,7 @@ class ConnectionNode:
 
     name: str
     stored: bool = False
-    grants: tuple[str, ...] = ()  # narrows the identity's grants; empty = no narrowing
+    grants: tuple[str, ...] | None = None  # narrows the identity's grants; None = no narrowing, () = allows nothing
     profile: str | None = None
     disabled: bool = False
     first_seen: int | None = None
@@ -397,7 +401,7 @@ class ConnectionNode:
         grants = d.get("grants")
         profile = d.get("profile")
         return cls(name=name, stored=bool(d.get("stored")),
-                   grants=tuple(str(g) for g in grants) if isinstance(grants, list) else (),
+                   grants=tuple(str(g) for g in grants) if isinstance(grants, list) else None,
                    profile=str(profile) if profile else None, disabled=bool(d.get("disabled")),
                    first_seen=epoch("first_seen"), last_seen=epoch("last_seen"))
 

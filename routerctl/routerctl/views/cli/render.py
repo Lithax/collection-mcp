@@ -247,9 +247,16 @@ def _identities(data: list[Any], term: Terminal, layout: str | None) -> None:
             term.say("  connections:")
             for conn in ident.connections:
                 bits = [f"tool profile {conn.profile}" if conn.profile else "",
-                        f"grants {joined(conn.grants)}" if conn.grants else "", "disabled" if conn.disabled else ""]
+                        _narrowing(conn.grants), "disabled" if conn.disabled else ""]
                 extra = "; ".join(b for b in bits if b)
                 term.say(f"    {conn.name}" + (f"  ({extra})" if extra else ""))
+
+
+def _narrowing(grants: Any) -> str:
+    """What a connection's own grants say: nothing when it does not narrow, a clear word when it allows nothing."""
+    if grants is None:
+        return ""
+    return f"grants {joined(grants)}" if grants else "grants none (allows nothing)"
 
 
 def _tree(data: list[Any], term: Terminal, layout: str | None) -> None:
@@ -270,7 +277,7 @@ def _tree(data: list[Any], term: Terminal, layout: str | None) -> None:
         for n, conn in enumerate(ident.connections):
             last = n == len(ident.connections) - 1
             cbits = ["" if conn.stored else "not stored", f"tool profile {conn.profile}" if conn.profile else "",
-                     f"grants {joined(conn.grants)}" if conn.grants else "", "disabled" if conn.disabled else "",
+                     _narrowing(conn.grants), "disabled" if conn.disabled else "",
                      f"last seen {when(conn.last_seen)}" if conn.last_seen else "never seen signing in"]
             term.say(("`-- " if last else "|-- ") + conn.name + "  (" + "; ".join(b for b in cbits if b) + ")")
             pad = "    " if last else "|   "

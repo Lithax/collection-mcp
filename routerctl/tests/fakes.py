@@ -95,7 +95,7 @@ class FakeRouter:
         self.defaults: dict[str, dict[str, Any]] = {}  # chat handle -> what set_defaults stored
         self.shell_resets: list[dict[str, Any]] = []
         self.identities: dict[str, Any] = {"alice": {"grants": ["*"], "accounts": ["github:alice"], "disabled": False,
-                                                     "connections": {"claude": {"grants": [], "profile": None,
+                                                     "connections": {"claude": {"profile": None,
                                                                                 "disabled": False}}}}
         self.profiles: dict[str, Any] = {"lean": {"expose": ["call"], "exposable": ["sandbox.*"], "alias": {}}}
         self.token_records: dict[str, dict[str, Any]] = {}
@@ -769,7 +769,7 @@ class FakeRouter:
         for ident, item in sorted(self.identities.items()):
             conns: dict[str, Any] = {}
             for name, c in item.get("connections", {}).items():
-                conns[name] = {"stored": True, "grants": c.get("grants") or None, "profile": c.get("profile"),
+                conns[name] = {"stored": True, "grants": c.get("grants"), "profile": c.get("profile"),
                                "disabled": bool(c.get("disabled"))}
             for name in self.seen.get(ident, {}):
                 conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False})
@@ -809,7 +809,7 @@ class FakeRouter:
                 return 400, {"error": f"unknown identity '{parts[2]}'"}
             if body.get("profile") and body["profile"] not in self.profiles:
                 return 400, {"error": f"unknown profile '{body['profile']}'"}
-            conn = ident["connections"].setdefault(parts[4], {"grants": [], "profile": None, "disabled": False})
+            conn = ident["connections"].setdefault(parts[4], {"profile": None, "disabled": False})  # no grants key: no narrowing
             for key in ("grants", "profile", "disabled"):
                 if body.get(key) is not None:
                     conn[key] = body[key]

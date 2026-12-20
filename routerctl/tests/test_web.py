@@ -353,6 +353,16 @@ class TestAdminPage(WebCase):
         self.assertEqual((seen["stored"], seen["last_seen"], seen["tokens"]), (False, 1_900_003_600, []))
         self.assertEqual((stored["stored"], [t["state"] for t in stored["tokens"]]), (True, ["active"]))
 
+    def test_a_connection_that_allows_nothing_reaches_the_page_as_an_empty_list_not_as_null(self):
+        # the page tells "no narrowing" (null) from "nothing allowed" ([]) by this difference
+        self.fake.identities["alice"]["connections"]["claude"]["grants"] = []
+        conns = {c["name"]: c for c in self.call("admin.tree", web=self.admin)["data"][0]["connections"]}
+        self.assertEqual(conns["claude"]["grants"], [])
+        self.assertIsNone(conns["chatgpt"]["grants"])
+        self.fake.identities["alice"]["connections"]["claude"]["grants"] = ["sandbox.*"]
+        conns = {c["name"]: c for c in self.call("admin.tree", web=self.admin)["data"][0]["connections"]}
+        self.assertEqual(conns["claude"]["grants"], ["sandbox.*"])
+
     def test_the_catalog_the_selectors_read_has_servers_with_tools(self):
         catalog = self.call("admin.catalog", web=self.admin)
         self.assertEqual(catalog["kind"], "catalog")

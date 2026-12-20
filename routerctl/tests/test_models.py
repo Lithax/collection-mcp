@@ -14,8 +14,8 @@ from routerctl.models.admin import AdminGateway
 from routerctl.models.mcp_http import McpHttpClient
 from routerctl.models.router import RouterGateway
 from routerctl.models.sandbox import SandboxGateway
-from routerctl.models.types import (CatalogServer, ConnectionNode, IssuedToken, Sandbox, Setting, TokenRecord, parse_exec,
-                                    to_jsonable)
+from routerctl.models.types import (CatalogServer, Connection, ConnectionNode, IssuedToken, Sandbox, Setting, TokenRecord,
+                                    parse_exec, to_jsonable)
 from routerctl.settings import ConfigStore, Settings, check_token, mask, normalize_url, resolve
 from tests.fakes import FakeRouter
 
@@ -74,7 +74,7 @@ class TestTypes(unittest.TestCase):
         seen = ConnectionNode.from_dict("claude", {"stored": False, "grants": None, "profile": None, "disabled": False,
                                                    "first_seen": 1900000000, "last_seen": 1900003600})
         self.assertEqual((seen.stored, seen.grants, seen.profile, seen.first_seen, seen.last_seen),
-                         (False, (), None, 1900000000, 1900003600))
+                         (False, None, None, 1900000000, 1900003600))
         stored = ConnectionNode.from_dict("ci", {"stored": True, "grants": ["sandbox.*"], "profile": "lean",
                                                  "disabled": True, "first_seen": None, "last_seen": None})
         self.assertEqual((stored.stored, stored.grants, stored.profile, stored.disabled, stored.last_seen),
@@ -82,8 +82,21 @@ class TestTypes(unittest.TestCase):
 
     def test_a_connection_with_odd_fields_does_not_crash_the_tree(self):
         odd = ConnectionNode.from_dict("x", {"grants": "all", "first_seen": True, "last_seen": "yesterday"})
-        self.assertEqual((odd.grants, odd.first_seen, odd.last_seen), ((), None, None))
+        self.assertEqual((odd.grants, odd.first_seen, odd.last_seen), (None, None, None))
         self.assertEqual(ConnectionNode.from_dict("y", None), ConnectionNode(name="y"))
+
+    def test_a_connection_that_allows_nothing_is_not_one_that_does_not_narrow(self):
+        # the router keeps the two apart: no grants key = the identity's grants apply, grants [] = nothing is allowed
+        for cls, name in ((ConnectionNode, "claude"), (Connection, "claude")):
+            with self.subTest(cls=cls.__name__):
+                if cls is ConnectionNode:
+                    unset, nothing, some = (cls.from_dict(name, d) for d in ({"stored": True}, {"stored": True, "grants": []},
+                                                                              {"stored": True, "grants": ["sandbox.*"]}))
+                else:
+                    unset, nothing, some = (cls.from_dict(name, d) for d in ({}, {"grants": []}, {"grants": ["sandbox.*"]}))
+                self.assertIsNone(unset.grants)
+                self.assertEqual(nothing.grants, ())
+                self.assertEqual(some.grants, ("sandbox.*",))
 
     def test_a_catalog_server_keeps_its_tools_and_its_error(self):
         ok = CatalogServer.from_dict("sandbox", {"description": "Sandboxes", "loaded": True, "error": None,
