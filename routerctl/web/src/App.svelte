@@ -40,7 +40,7 @@
   </header>
 
   <div class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 md:flex-row">
-    <nav class="flex gap-1 md:w-48 md:shrink-0 md:flex-col" aria-label="Pages">
+    <nav class="flex flex-wrap gap-1 md:w-48 md:shrink-0 md:flex-col md:flex-nowrap" aria-label="Pages">
       {#each pages as item (item.id)}
         <a
           href={`#${item.id}`}

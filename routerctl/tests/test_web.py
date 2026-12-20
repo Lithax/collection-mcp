@@ -306,6 +306,83 @@ class TestChatHandle(WebCase):
         self.assertIsNone(self.fake.inner[-1]["handle"])
 
 
+class TestSandboxPages(WebCase):
+    """What the Sandboxes and Terminal pages ask for, as the page sends it."""
+
+    def test_the_limits_and_the_images_come_back_as_data(self):
+        limits = self.call("sandboxes.backends")
+        self.assertEqual(limits["kind"], "backends")
+        self.assertEqual(sorted(limits["data"]), ["backends", "ceilings", "defaults", "profiles", "requestable_folder_mappings"])
+        images = self.call("sandboxes.images", {"backend": "docker"})
+        self.assertEqual([i["ref"] for i in images["data"]], ["python:3.12-slim"])
+
+    def test_a_sandbox_is_created_from_the_form_and_destroyed(self):
+        made = self.call("sandboxes.create", {"name": "form", "image": "python:3.12-slim", "cpus": 0.5, "memory_mb": 512,
+                                              "env": ["A=1", "B=two words"], "ttl_seconds": 3600, "start": False})
+        self.assertTrue(made["ok"], made)
+        box = made["data"][0]
+        self.assertEqual((box["name"], box["cpus"], box["memory_mb"]), ("form", 0.5, 512))
+        self.assertEqual((box["env_names"], box["expires_in_seconds"], box["state"]), (["A", "B"], 3600, "stopped"))
+        sent = self.fake.inner[-1]["arguments"]
+        self.assertEqual(sent["env"], {"A": "1", "B": "two words"})  # the page sends NAME=value lines, the controller parses them
+        started = self.call("sandboxes.start", {"name": "form"})
+        self.assertEqual(started["data"][0]["state"], "running")
+        self.assertTrue(self.call("sandboxes.extend", {"seconds": 600, "name": "form"})["ok"])
+        gone = self.call("sandboxes.destroy", {"name": "form"})
+        self.assertTrue(gone["ok"], gone)
+        self.assertNotIn("form", self.fake.sandboxes)
+
+    def test_a_bad_environment_line_is_a_usage_error_and_nothing_is_created(self):
+        bad = self.call("sandboxes.create", {"name": "nope", "env": ["not an assignment"]})
+        self.assertEqual((bad["ok"], bad["exit_code"]), (False, 2))
+        self.assertNotIn("nope", self.fake.sandboxes)
+
+    def test_an_image_can_be_pulled_and_one_in_use_is_not_removed(self):
+        self.assertTrue(self.call("sandboxes.pull_image", {"image": "alpine:3.20"})["ok"])
+        refs = [i["ref"] for i in self.call("sandboxes.images")["data"]]
+        self.assertIn("alpine:3.20", refs)
+        self.assertTrue(self.call("sandboxes.remove_image", {"image": "alpine:3.20"})["ok"])
+        busy = self.call("sandboxes.remove_image", {"image": "python:3.12-slim"})  # `work` uses it
+        self.assertFalse(busy["ok"])
+        self.assertIn("in use", busy["message"])
+
+    def test_a_command_is_checked_without_running_it(self):
+        ok = self.call("commands.check", {"command": "ls", "sandbox": "work"})
+        self.assertEqual((ok["kind"], ok["data"]["action"], ok["data"]["would"]), ("check", "allow", "run"))
+        bad = self.call("commands.check", {"command": "rm -rf /tmp/x"})
+        self.assertEqual(bad["data"]["action"], "block")
+        self.assertEqual({c["tool"] for c in self.fake.inner}, {"check_command"})
+
+    def test_a_command_runs_with_its_folder_session_and_time_limit(self):
+        r = self.call("commands.run", {"command": "ls", "sandbox": "work", "cwd": "/workspace/proj", "timeout": 30,
+                                       "session": "web", "stdin": "x"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["data"]["stdout"].strip(), "ran: ls")
+        sent = self.fake.inner[-1]["arguments"]
+        self.assertEqual((sent["cwd"], sent["session"], sent["timeout_seconds"], sent["stdin"]), ("/workspace/proj", "web", 30, "x"))
+        self.assertEqual(self.call("commands.run", {"command": "   "})["exit_code"], 2)
+        self.assertEqual(self.call("commands.run", {"command": "ls", "timeout": 0})["exit_code"], 2)
+
+    def test_shell_sessions_can_be_listed_and_reset(self):
+        info = self.call("commands.shell_info", {"sandbox": "work"})
+        self.assertEqual([s["name"] for s in info["data"]["sessions"]["open"]], ["default"])
+        done = self.call("commands.reset_session", {"session": "default", "sandbox": "work"})
+        self.assertTrue(done["ok"], done)
+        self.assertEqual(self.fake.shell_resets, [{"sandbox": "work", "session": "default"}])
+
+    def test_defaults_belong_to_the_chat_handle(self):
+        without = self.call("sandboxes.show_defaults")
+        self.assertEqual((without["ok"], without["exit_code"]), (False, 2))
+        handle = self.call("router.open_handle")["data"]
+        said = self.call("sandboxes.set_defaults", {"sandbox": "work", "lean": True})
+        self.assertTrue(said["ok"], said)
+        self.assertEqual(self.fake.defaults[handle]["input"], {"sandbox": "work"})
+        self.assertEqual(self.fake.defaults[handle]["output"]["status"], False)
+        self.assertIn("work", self.call("sandboxes.show_defaults")["message"])
+        nothing = self.call("sandboxes.set_defaults", {})
+        self.assertEqual((nothing["ok"], nothing["exit_code"]), (False, 2))
+
+
 class TestApprovals(WebCase):
     def run_in_background(self, op: str, args: dict[str, Any]) -> dict:
         out: dict[str, Any] = {}

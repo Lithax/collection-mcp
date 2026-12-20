@@ -2,10 +2,16 @@
 // `run()` from lib/state.svelte.js. Add one here and it appears in the menu.
 import Plug from '@lucide/svelte/icons/plug';
 import Network from '@lucide/svelte/icons/network';
+import Box from '@lucide/svelte/icons/box';
+import Terminal from '@lucide/svelte/icons/terminal';
 import Connection from './Connection.svelte';
 import Router from './Router.svelte';
+import Sandboxes from './Sandboxes.svelte';
+import TerminalPage from './Terminal.svelte';
 
 export const pages = [
   { id: 'connection', label: 'Connection', icon: Plug, component: Connection },
   { id: 'router', label: 'Router', icon: Network, component: Router },
+  { id: 'sandboxes', label: 'Sandboxes', icon: Box, component: Sandboxes },
+  { id: 'terminal', label: 'Terminal', icon: Terminal, component: TerminalPage },
 ];

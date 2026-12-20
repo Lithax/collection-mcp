@@ -3,6 +3,7 @@ import { answer, approvals, call, info } from './api.js';
 
 export const app = $state({
   profile: '', // '' = the profile the server resolves by itself (the saved default)
+  sandbox: '', // the sandbox the Terminal (and later the Files page) act in; '' = the server's default sandbox
   profiles: [], // names of the saved profiles
   defaultProfile: '',
   version: '',

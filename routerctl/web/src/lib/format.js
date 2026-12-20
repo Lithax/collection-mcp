@@ -27,3 +27,28 @@ export const label = (key) => String(key).replaceAll('_', ' ');
 export function when(seconds) {
   return typeof seconds === 'number' && seconds > 0 ? new Date(seconds * 1000).toLocaleString() : '';
 }
+
+/** A length of time in seconds, in at most two units: 45 s, 12 min, 3 h 5 min, 2 d 4 h ('' when it is not a number). */
+export function span(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds)) return '';
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return m % 60 ? `${h} h ${m % 60} min` : `${h} h`;
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
+}
+
+/** Mebibytes as 512 MiB or 1.5 GiB ('' when it is not a number). */
+export function mib(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '';
+  return n >= 1024 ? `${+(n / 1024).toFixed(1)} GiB` : `${n} MiB`;
+}
+
+/** The text of a form field as a number, or undefined when it is empty. NaN when it is not a number (the caller says so). */
+export function numberOrNone(text) {
+  const t = String(text ?? '').trim();
+  return t === '' ? undefined : Number(t);
+}

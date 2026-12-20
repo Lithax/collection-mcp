@@ -81,6 +81,9 @@ class FakeRouter:
         self.sessions: set[str] = set()
         self.sandboxes: dict[str, dict[str, Any]] = {"work": _sandbox("work"), "old": _sandbox("old", "stopped")}
         self.files: dict[tuple[str, str], str] = {}
+        self.images: list[dict[str, Any]] = [{"ref": "python:3.12-slim", "size_mb": 130}]
+        self.defaults: dict[str, dict[str, Any]] = {}  # chat handle -> what set_defaults stored
+        self.shell_resets: list[dict[str, Any]] = []
         self.identities: dict[str, Any] = {"alice": {"grants": ["*"], "accounts": ["github:alice"], "disabled": False,
                                                      "connections": {"claude": {"grants": [], "profile": None,
                                                                                 "disabled": False}}}}
@@ -282,7 +285,21 @@ class FakeRouter:
             return self._error(f"unknown or denied tool '{args.get('tool')}'")
         self.inner.append({"tool": args.get("tool"), "arguments": args.get("arguments") or {}, "handle": handle,
                            "server": server})
+        if args.get("tool") in ("set_defaults", "show_defaults"):
+            return self._defaults(str(args.get("tool")), handle, args.get("arguments") or {})
         return self._sandbox_tool(str(args.get("tool")), args.get("arguments") or {}, out)
+
+    def _defaults(self, tool: str, handle: str | None, a: dict[str, Any]) -> dict[str, Any]:
+        """Like the real server: defaults belong to a chat handle and nothing is stored without one."""
+        if handle is None:
+            return self._error("set_defaults needs a chat handle: call open() first")
+        stored = self.defaults.setdefault(handle, {})
+        if tool == "set_defaults":
+            for key in ("input", "output"):
+                if a.get(key):
+                    stored.setdefault(key, {}).update(a[key])
+            return self._text("ok " + json.dumps(stored))
+        return self._text(json.dumps(stored) if stored else "no defaults set")
 
     # -- the pretend sandbox server --------------------------------------------------------------
     def _sandbox_tool(self, tool: str, a: dict[str, Any], out: _Out) -> dict[str, Any]:
@@ -314,8 +331,64 @@ class FakeRouter:
                 answer = self._elicit(out, "Allow outbound network for this sandbox?")
                 if answer.get("action") != "accept":
                     return self._error("denied: the human declined outbound network")
-            self.sandboxes[name] = _sandbox(name, network=a.get("network") or "none", image=a.get("image") or "python:3.12-slim")
+            extra = {k: a[k] for k in ("cpus", "memory_mb", "disk_mb", "pids", "workdir", "profile", "ports")
+                     if a.get(k) is not None}
+            if a.get("ttl_seconds") is not None:
+                extra["expires_in_seconds"] = a["ttl_seconds"]
+            if a.get("env"):
+                extra["env_names"] = sorted(a["env"])
+            if a.get("start") is False:
+                extra.update(state="stopped", runtime_state="stopped")
+            self.sandboxes[name] = _sandbox(name, network=a.get("network") or "none",
+                                            image=a.get("image") or "python:3.12-slim", **extra)
             return text(json.dumps(self.sandboxes[name]))
+        if tool == "sandbox_backends":
+            return text(json.dumps({
+                "backends": [{"backend": "docker", "enabled": True, "available": True, "detail": "docker 27",
+                              "networks": ["none", "outbound"], "ports_on": ["outbound"], "caveats": []},
+                             {"backend": "qemu", "enabled": False}],
+                "defaults": {"backend": "docker", "network": "none", "cpus": 1.0, "memory_mb": 1024, "disk_mb": 2000,
+                             "ttl_seconds": None, "workdir": "/workspace"},
+                "ceilings": {"max_sandboxes": 5, "max_cpus": 2.0, "max_memory_mb": 4096, "max_disk_mb": 8000,
+                             "max_pids": 1024, "max_ttl_seconds": 86400, "network_access": True,
+                             "published_ports": True, "host_port_range": [20000, 20100]},
+                "profiles": ["small", "build"],
+                "requestable_folder_mappings": {"proj": {"guest": "/workspace/proj", "mode": "rw"},
+                                                "docs": {"guest": "/workspace/docs", "mode": "ro"}}}))
+        if tool == "image_list":
+            return text(json.dumps(self.images))
+        if tool == "image_pull":
+            if not a.get("image"):
+                return self._error("say which image")
+            if not any(i["ref"] == a["image"] for i in self.images):
+                self.images.append({"ref": a["image"], "size_mb": 42})
+            return text(f"pulled {a['image']}")
+        if tool == "image_remove":
+            if any(b["image"] == a.get("image") for b in self.sandboxes.values()):
+                return self._error("image is in use by a sandbox")
+            self.images = [i for i in self.images if i["ref"] != a.get("image")]
+            return text(f"removed {a.get('image')}")
+        if tool == "check_command":
+            cmd = str(a.get("command", ""))
+            action = "block" if cmd.startswith("rm -rf /") else "confirm" if cmd.rstrip().endswith("&") else "allow"
+            return text(json.dumps({
+                "action": action, "level": {"allow": "safe", "confirm": "risky", "block": "critical"}[action],
+                "reasons": [] if action == "allow" else ["pretend rule"],
+                "findings": [] if action == "allow" else [{"level": "risky", "rule": "fake", "category": "general",
+                                                           "message": "the fake does not like this"}],
+                "mode_violations": [], "notes": [], "would": {"allow": "run", "confirm": "ask a human first",
+                                                              "block": "refuse"}[action],
+                "parsed_commands": cmd.split()[:1]}))
+        if tool == "shell_info":
+            return text(json.dumps({"target": box, "mode": "normal", "roots": ["/workspace"],
+                                    "default_cwd": "/workspace", "network": False,
+                                    "limits": {"timeout_seconds": 60, "max_timeout_seconds": 900},
+                                    "sessions": {"enabled": True, "max": 3, "open": [
+                                        {"name": "default", "cwd": "/workspace", "env_changed": [], "env_unset": [],
+                                         "commands": 2}]}}))
+        if tool == "reset_shell_session":
+            self.shell_resets.append({"sandbox": box, "session": a.get("session")})
+            return text(f"reset 1 session(s) in {box}")
         if tool == "run_command":
             if box not in self.sandboxes:
                 return self._error(f"no sandbox named '{box}'")
