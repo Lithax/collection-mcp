@@ -94,7 +94,7 @@
     {#if section === 'identities'}
       <Identities {tree} {notes} {profiles} {catalog} {unread} {reading} onchanged={load} onreadservers={readServers} />
     {:else if section === 'profiles'}
-      <Profiles {profiles} onchanged={load} />
+      <Profiles {profiles} {catalog} {unread} {reading} onchanged={load} onreadservers={readServers} />
     {:else if section === 'settings'}
       <Settings />
     {:else}

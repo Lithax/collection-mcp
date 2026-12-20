@@ -287,7 +287,10 @@ class FakeRouter:
             if args.get("server") not in ("sandbox", "github"):
                 return self._error(f"unknown server '{args.get('server')}'")
             if args.get("tool"):
-                return self._value({"name": args["tool"], "description": "a tool", "inputSchema": {"type": "object"}})
+                schema: dict[str, Any] = {"type": "object"}
+                if args["tool"] == "run_command":  # one tool that needs something, so the page can start the arguments from it
+                    schema = {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}
+                return self._value({"name": args["tool"], "description": "a tool", "inputSchema": schema})
             return self._value({"server": args["server"],
                                 "advertised": [{"name": "run_command", "description": "Run a command"}],
                                 "callable": [{"name": "sandbox_list", "description": "List sandboxes"}]})

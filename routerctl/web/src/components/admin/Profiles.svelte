@@ -1,18 +1,31 @@
 <script>
   // Profiles: named choices of which tools a connection sees listed (natively, on demand, under short names). A profile
-  // changes what a client sees, never what it may do: that is grants. Edit fills the form with what is set.
+  // changes what a client sees, never what it may do: that is grants. Edit fills the form with what is set. The tool fields
+  // suggest what the router really has (the catalog); anything that is a valid pattern can still be typed.
   import Pencil from '@lucide/svelte/icons/pencil';
   import Save from '@lucide/svelte/icons/save';
+  import AliasEditor from '../pick/AliasEditor.svelte';
+  import GrantsPicker from '../pick/GrantsPicker.svelte';
+  import Pick from '../pick/Pick.svelte';
   import Result from '../Result.svelte';
+  import UnreadNote from './UnreadNote.svelte';
   import { run } from '../../lib/state.svelte.js';
-  import { aliasText, listText, onOffOf, onOffValue, parseAliases, splitList } from '../../lib/admin.js';
+  import { aliasObject, aliasRows, aliasText, exposeOptions, onOffOf, onOffValue, nameProblem, toolTargets } from '../../lib/admin.js';
 
-  let { profiles = [], onchanged = () => {} } = $props();
+  let { profiles = [], catalog = [], unread = 0, reading = false, onchanged = () => {}, onreadservers = () => {} } = $props();
+
+  const ON_OFF = [
+    { value: '', label: 'Leave as it is' },
+    { value: 'on', label: 'On' },
+    { value: 'off', label: 'Off' },
+  ];
+  const listOptions = $derived(exposeOptions(catalog));
+  const targets = $derived(toolTargets(catalog));
 
   let name = $state('');
-  let expose = $state('');
-  let exposable = $state('');
-  let aliases = $state('');
+  let expose = $state([]);
+  let exposable = $state([]);
+  let rows = $state([]);
   let autoExpose = $state('');
   let aliasExpose = $state('');
   let formError = $state('');
@@ -22,9 +35,9 @@
 
   function edit(p) {
     name = p.name;
-    expose = listText(p.expose);
-    exposable = listText(p.exposable);
-    aliases = aliasText(p.alias);
+    expose = [...(p.expose ?? [])];
+    exposable = [...(p.exposable ?? [])];
+    rows = aliasRows(p.alias);
     autoExpose = onOffOf(p.auto_expose);
     aliasExpose = onOffOf(p.alias_expose);
     formError = '';
@@ -36,16 +49,17 @@
     event.preventDefault();
     formError = '';
     outcome = null;
-    if (!name.trim()) {
-      formError = 'Name the profile.';
+    const problem = nameProblem(name);
+    if (problem) {
+      formError = problem === 'Give it a name.' ? 'Name the profile.' : problem;
       return;
     }
-    const parsed = parseAliases(aliases);
+    const parsed = aliasObject(rows);
     if (parsed.error) {
       formError = parsed.error;
       return;
     }
-    const args = { name: name.trim(), expose: splitList(expose), exposable: splitList(exposable), alias: parsed.value };
+    const args = { name: name.trim(), expose: [...expose], exposable: [...exposable], alias: parsed.value };
     const auto = onOffValue(autoExpose);
     const viaAlias = onOffValue(aliasExpose);
     if (auto !== undefined) args.auto_expose = auto;
@@ -87,6 +101,7 @@
 
 <section class="card space-y-3" aria-labelledby="profile-form-title">
   <h2 id="profile-form-title" class="h2">Add or change a profile</h2>
+  <UnreadNote {unread} {reading} what="suggestions" onread={onreadservers} />
   <form class="grid gap-3 sm:grid-cols-2" onsubmit={save}>
     <div class="sm:col-span-2">
       <label class="label" for="pf-name">Name</label>
@@ -95,32 +110,23 @@
     </div>
     <div>
       <label class="label" for="pf-expose">Listed natively</label>
-      <input id="pf-expose" class="input" bind:value={expose} placeholder="sandbox.run_command, files.*" autocomplete="off" />
+      <GrantsPicker id="pf-expose" bind:value={expose} options={listOptions} deny={false} empty="No tool is listed natively." />
     </div>
     <div>
       <label class="label" for="pf-exposable">Offered on demand</label>
-      <input id="pf-exposable" class="input" bind:value={exposable} placeholder="sandbox.*" autocomplete="off" />
+      <GrantsPicker id="pf-exposable" bind:value={exposable} options={listOptions} deny={false} empty="No tool is offered on demand." />
     </div>
     <div class="sm:col-span-2">
-      <label class="label" for="pf-alias">Short names</label>
-      <textarea id="pf-alias" class="textarea" rows="3" bind:value={aliases} placeholder="run=sandbox.run_command"></textarea>
-      <p class="hint mt-1">One per line: SHORT=server.tool.</p>
+      <span class="label">Short names</span>
+      <AliasEditor bind:rows options={targets} idPrefix="pf-alias" />
     </div>
     <div>
       <label class="label" for="pf-auto">Expose tools automatically</label>
-      <select id="pf-auto" class="input" bind:value={autoExpose}>
-        <option value="">leave as it is</option>
-        <option value="on">on</option>
-        <option value="off">off</option>
-      </select>
+      <Pick id="pf-auto" bind:value={autoExpose} options={ON_OFF} />
     </div>
     <div>
       <label class="label" for="pf-alias-expose">Expose short names natively</label>
-      <select id="pf-alias-expose" class="input" bind:value={aliasExpose}>
-        <option value="">leave as it is</option>
-        <option value="on">on</option>
-        <option value="off">off</option>
-      </select>
+      <Pick id="pf-alias-expose" bind:value={aliasExpose} options={ON_OFF} />
     </div>
     <div class="sm:col-span-2 flex flex-wrap items-center gap-3">
       <button class="btn btn-primary" type="submit"><Save size={16} /> Save profile</button>

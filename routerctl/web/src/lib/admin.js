@@ -41,23 +41,39 @@ export function splitList(text) {
 /** A list as the field shows it. */
 export const listText = (items) => (Array.isArray(items) ? items.join(', ') : '');
 
-/** Aliases typed one per line as SHORT=server.tool. `{ value }` is the object to send, `{ error }` says which line is wrong. */
-export function parseAliases(text) {
+/** The aliases of a profile as one line each, SHORT=server.tool (how the command line writes them). */
+export const aliasText = (alias) => Object.entries(alias ?? {}).map(([short, target]) => `${short}=${target}`).join('\n');
+
+/** The aliases of a profile as the rows of the editor. */
+export const aliasRows = (alias) => Object.entries(alias ?? {}).map(([short, target]) => ({ short, target }));
+
+/** Why a short name is not one the router takes (a name, and no dot: a dot would make it look like server.tool), or ''. */
+export function shortNameProblem(text) {
+  const problem = nameProblem(text);
+  if (problem) return problem;
+  return String(text).includes('.') ? 'A short name has no dot.' : '';
+}
+
+/** The rows of the alias editor as the object to send. Rows with nothing in them are skipped; `{ error }` names the first row that
+ *  cannot be saved (rows are counted as the person sees them, from 1). */
+export function aliasObject(rows) {
   const value = {};
-  for (const [i, line] of String(text ?? '').split('\n').entries()) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const at = trimmed.indexOf('=');
-    const short = at > 0 ? trimmed.slice(0, at).trim() : '';
-    const target = at > 0 ? trimmed.slice(at + 1).trim() : '';
-    if (!short || !target) return { error: `Line ${i + 1} is not an alias: write SHORT=server.tool.` };
+  for (const [i, row] of (Array.isArray(rows) ? rows : []).entries()) {
+    const short = String(row?.short ?? '').trim();
+    const target = String(row?.target ?? '').trim();
+    if (!short && !target) continue;
+    const at = `Short name ${i + 1}`;
+    const problem = short ? shortNameProblem(short) : 'write the short name.';
+    if (problem) return { error: `${at}: ${problem.charAt(0).toLowerCase()}${problem.slice(1)}` };
+    if (!target) return { error: `${at}: choose the tool “${short}” stands for.` };
+    if (!target.includes('.') || target.includes('*') || /\s/.test(target) || target.startsWith('.') || target.endsWith('.')) {
+      return { error: `${at}: the tool is one tool, written server.tool.` };
+    }
+    if (short in value) return { error: `${at}: “${short}” is already used above.` };
     value[short] = target;
   }
   return { value };
 }
-
-/** The aliases of a profile as the textarea shows them. */
-export const aliasText = (alias) => Object.entries(alias ?? {}).map(([short, target]) => `${short}=${target}`).join('\n');
 
 /** The on/off choice of a profile option: true -> 'on', false -> 'off', anything else (not set) -> ''. */
 export const onOffOf = (value) => (value === true ? 'on' : value === false ? 'off' : '');
@@ -120,6 +136,19 @@ export function grantOptions(catalog) {
   for (const s of Array.isArray(catalog) ? catalog : []) {
     out.push({ value: `${s.name}.*`, group: s.name, hint: `all tools of ${s.name}` });
     for (const t of s.tools ?? []) out.push({ value: `${s.name}.${t.name}`, group: s.name, hint: t.description || '' });
+  }
+  return out;
+}
+
+/** What an expose list may suggest: each server as `server.*` and each of its tools. A profile only lists tools, so no `*`, no
+ *  admin API and no Deny (a profile never takes anything away: that is what grants are for). */
+export const exposeOptions = (catalog) => grantOptions(catalog).filter((o) => o.group !== 'Everything');
+
+/** Every tool of the catalog as `server.tool`: the choices for what a short name stands for. */
+export function toolTargets(catalog) {
+  const out = [];
+  for (const s of Array.isArray(catalog) ? catalog : []) {
+    for (const t of s.tools ?? []) out.push({ value: `${s.name}.${t.name}`, label: `${s.name}.${t.name}`, hint: t.description || '' });
   }
   return out;
 }

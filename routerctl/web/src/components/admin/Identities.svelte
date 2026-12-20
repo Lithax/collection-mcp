@@ -8,13 +8,13 @@
   import KeyRound from '@lucide/svelte/icons/key-round';
   import Pencil from '@lucide/svelte/icons/pencil';
   import Plus from '@lucide/svelte/icons/plus';
-  import RefreshCw from '@lucide/svelte/icons/refresh-cw';
   import Trash from '@lucide/svelte/icons/trash';
   import * as Collapsible from '$lib/components/ui/collapsible/index.js';
   import ConfirmDialog from './ConfirmDialog.svelte';
   import ConnectionDialog from './ConnectionDialog.svelte';
   import IdentityDialog from './IdentityDialog.svelte';
   import TokenDialog from './TokenDialog.svelte';
+  import UnreadNote from './UnreadNote.svelte';
   import Result from '../Result.svelte';
   import { run } from '../../lib/state.svelte.js';
   import { when } from '../../lib/format.js';
@@ -155,17 +155,7 @@
   </div>
 
   {#each notes as note, i (i)}<p class="hint break-words">{note}</p>{/each}
-  {#if unread > 0}
-    <div class="flex flex-wrap items-center justify-between gap-2 rounded-md border p-2">
-      <p class="hint">
-        {unread} {unread === 1 ? 'server has' : 'servers have'} not been read by the router yet, so their tools are missing from the grant
-        suggestions. You can still type any pattern.
-      </p>
-      <button class="btn h-8" onclick={onreadservers} disabled={reading}>
-        <RefreshCw size={14} class={reading ? 'animate-spin' : ''} /> Read them now
-      </button>
-    </div>
-  {/if}
+  <UnreadNote {unread} {reading} what="grant suggestions" onread={onreadservers} />
 
   {#if tree.length}
     <ul class="space-y-3">

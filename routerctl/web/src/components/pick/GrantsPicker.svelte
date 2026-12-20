@@ -8,7 +8,7 @@
   import { Switch } from '$lib/components/ui/switch/index.js';
   import { grantProblem, isDeny } from '../../lib/admin.js';
 
-  let { value = $bindable([]), options = [], id = undefined, empty = 'Nothing added.', disabled = false } = $props();
+  let { value = $bindable([]), options = [], id = undefined, empty = 'Nothing added.', disabled = false, deny = true } = $props();
 
   let open = $state(false);
   let query = $state('');
@@ -22,9 +22,11 @@
     }
     return [...byGroup];
   });
-  const withSign = (grant) => (asDeny && !isDeny(grant) ? `-${grant}` : grant);
+  const withSign = (grant) => (deny && asDeny && !isDeny(grant) ? `-${grant}` : grant);
   const typed = $derived(withSign(query.trim()));
-  const typedProblem = $derived(query.trim() ? grantProblem(typed) : '');
+  const typedProblem = $derived(
+    !query.trim() ? '' : !deny && isDeny(typed) ? 'This list only adds tools: write server.tool, for example sandbox.*.' : grantProblem(typed),
+  );
   // The typed text is offered as its own entry only when it is a valid pattern that the list does not already show.
   const offerTyped = $derived(
     query.trim() !== '' && !typedProblem && !value.includes(typed) && !options.some((o) => withSign(o.value) === typed),
@@ -53,10 +55,12 @@
     <Popover.Trigger {id} {disabled} class="btn ml-auto h-7 px-2 text-xs"><Plus size={14} /> Add</Popover.Trigger>
     <Popover.Content class="w-96 max-w-[calc(100vw-2rem)] gap-0 p-0" align="end">
       <div class="flex items-center justify-between gap-3 border-b px-3 py-2">
-        <label class="flex items-center gap-2 text-xs">
-          <Switch size="sm" bind:checked={asDeny} />
-          Deny instead of allow
-        </label>
+        {#if deny}
+          <label class="flex items-center gap-2 text-xs">
+            <Switch size="sm" bind:checked={asDeny} />
+            Deny instead of allow
+          </label>
+        {/if}
         <span class="hint">Patterns such as sandbox.* work.</span>
       </div>
       <Command.Root>

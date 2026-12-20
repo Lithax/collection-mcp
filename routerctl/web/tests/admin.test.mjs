@@ -2,18 +2,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  aliasObject,
+  aliasRows,
   aliasText,
   expiryText,
+  exposeOptions,
   formatDuration,
   listText,
   onOffOf,
   onOffValue,
-  parseAliases,
   parseDuration,
   settingChanges,
   settingRange,
+  shortNameProblem,
   splitList,
   tokenTone,
+  toolTargets,
 } from '../src/lib/admin.js';
 
 test('a lifetime is read like the command line reads it', () => {
@@ -57,16 +61,39 @@ test('lists are split on commas, spaces and new lines, without empties or repeat
   assert.equal(listText(undefined), '');
 });
 
-test('aliases are one SHORT=server.tool per line', () => {
-  assert.deepEqual(parseAliases('run=sandbox.run_command\n\n  ls = sandbox.list_directory '), {
+test('the alias editor turns its rows into the object the router takes', () => {
+  assert.deepEqual(aliasObject([{ short: 'run', target: 'sandbox.run_command' }, { short: ' ls ', target: ' sandbox.list_directory ' }]), {
     value: { run: 'sandbox.run_command', ls: 'sandbox.list_directory' },
   });
-  assert.deepEqual(parseAliases(''), { value: {} });
-  assert.deepEqual(parseAliases('run=sandbox.run_command\noops'), { error: 'Line 2 is not an alias: write SHORT=server.tool.' });
-  assert.match(parseAliases('=x').error, /Line 1/);
-  assert.match(parseAliases('a=').error, /Line 1/);
-  assert.equal(aliasText({ run: 'sandbox.run_command', ls: 'sandbox.list_directory' }), 'run=sandbox.run_command\nls=sandbox.list_directory');
+  assert.deepEqual(aliasObject([]), { value: {} });
+  assert.deepEqual(aliasObject(undefined), { value: {} });
+  // a row with nothing in it is not an alias, but the rows are still counted as the person sees them
+  assert.deepEqual(aliasObject([{ short: '', target: '' }, { short: 'a', target: 'x.y' }]), { value: { a: 'x.y' } });
+  assert.equal(aliasObject([{ short: 'ok', target: 'a.b' }, { short: '', target: '' }, { short: 'x', target: '' }]).error, 'Short name 3: choose the tool “x” stands for.');
+  assert.equal(aliasObject([{ short: '', target: 'a.b' }]).error, 'Short name 1: write the short name.');
+  assert.match(aliasObject([{ short: 'a b', target: 'x.y' }]).error, /^Short name 1: use letters/);
+  assert.equal(aliasObject([{ short: 'a.b', target: 'x.y' }]).error, 'Short name 1: a short name has no dot.');
+  for (const target of ['sandbox', 'sandbox.*', 'a b.c', '.tool', 'server.']) {
+    assert.equal(aliasObject([{ short: 'x', target }]).error, 'Short name 1: the tool is one tool, written server.tool.', target);
+  }
+  assert.equal(aliasObject([{ short: 'x', target: 'a.b' }, { short: 'x', target: 'a.c' }]).error, 'Short name 2: “x” is already used above.');
+});
+
+test('a profile’s aliases become rows and one line each', () => {
+  const alias = { run: 'sandbox.run_command', ls: 'sandbox.list_directory' };
+  assert.deepEqual(aliasRows(alias), [{ short: 'run', target: 'sandbox.run_command' }, { short: 'ls', target: 'sandbox.list_directory' }]);
+  assert.deepEqual(aliasRows(undefined), []);
+  assert.equal(aliasText(alias), 'run=sandbox.run_command\nls=sandbox.list_directory');
   assert.equal(aliasText(undefined), '');
+  assert.equal(shortNameProblem('run'), '');
+  assert.match(shortNameProblem(''), /name/);
+});
+
+test('a profile’s lists suggest tools, never everything or the admin API', () => {
+  const catalog = [{ name: 'sandbox', tools: [{ name: 'run_command', description: 'Run a command' }] }, { name: 'empty', tools: [] }];
+  assert.deepEqual(exposeOptions(catalog).map((o) => o.value), ['sandbox.*', 'sandbox.run_command', 'empty.*']);
+  assert.deepEqual(toolTargets(catalog), [{ value: 'sandbox.run_command', label: 'sandbox.run_command', hint: 'Run a command' }]);
+  assert.deepEqual(toolTargets(undefined), []);
 });
 
 test('on and off options keep what is not set as it is', () => {
