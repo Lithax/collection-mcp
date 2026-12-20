@@ -9,12 +9,13 @@ import time
 import unittest
 from pathlib import Path
 
-from routerctl.errors import AuthError, ConfigError, RemoteError, TransportError
+from routerctl.errors import AuthError, ConfigError, CtlError, RemoteError, TransportError
 from routerctl.models.admin import AdminGateway
 from routerctl.models.mcp_http import McpHttpClient
 from routerctl.models.router import RouterGateway
 from routerctl.models.sandbox import SandboxGateway
-from routerctl.models.types import (IssuedToken, Sandbox, Setting, TokenRecord, parse_exec, to_jsonable)
+from routerctl.models.types import (CatalogServer, ConnectionNode, IssuedToken, Sandbox, Setting, TokenRecord, parse_exec,
+                                    to_jsonable)
 from routerctl.settings import ConfigStore, Settings, check_token, mask, normalize_url, resolve
 from tests.fakes import FakeRouter
 
@@ -68,6 +69,30 @@ class TestTypes(unittest.TestCase):
         self.assertEqual(TokenRecord(id="a", expires=int(now) + 100).state(now), "active")
         self.assertEqual(TokenRecord(id="a", expires=int(now) - 1).state(now), "expired")
         self.assertEqual(TokenRecord(id="a", expires=int(now) + 100, revoked=True).state(now), "revoked")
+
+    def test_a_connection_that_only_signed_in_has_no_settings_and_a_time(self):
+        seen = ConnectionNode.from_dict("claude", {"stored": False, "grants": None, "profile": None, "disabled": False,
+                                                   "first_seen": 1900000000, "last_seen": 1900003600})
+        self.assertEqual((seen.stored, seen.grants, seen.profile, seen.first_seen, seen.last_seen),
+                         (False, (), None, 1900000000, 1900003600))
+        stored = ConnectionNode.from_dict("ci", {"stored": True, "grants": ["sandbox.*"], "profile": "lean",
+                                                 "disabled": True, "first_seen": None, "last_seen": None})
+        self.assertEqual((stored.stored, stored.grants, stored.profile, stored.disabled, stored.last_seen),
+                         (True, ("sandbox.*",), "lean", True, None))
+
+    def test_a_connection_with_odd_fields_does_not_crash_the_tree(self):
+        odd = ConnectionNode.from_dict("x", {"grants": "all", "first_seen": True, "last_seen": "yesterday"})
+        self.assertEqual((odd.grants, odd.first_seen, odd.last_seen), ((), None, None))
+        self.assertEqual(ConnectionNode.from_dict("y", None), ConnectionNode(name="y"))
+
+    def test_a_catalog_server_keeps_its_tools_and_its_error(self):
+        ok = CatalogServer.from_dict("sandbox", {"description": "Sandboxes", "loaded": True, "error": None,
+                                                 "tools": [{"name": "run_command", "description": "Run."},
+                                                           {"description": "no name"}, "junk", {"name": "b"}]})
+        self.assertEqual([(t.name, t.description) for t in ok.tools], [("run_command", "Run."), ("b", "")])
+        self.assertEqual((ok.loaded, ok.disabled, ok.error), (True, False, None))
+        bad = CatalogServer.from_dict("demo", {"disabled": False, "loaded": False, "error": "refused", "tools": None})
+        self.assertEqual((bad.tools, bad.error), ((), "refused"))
 
     def test_a_router_setting_keeps_what_the_router_says_and_none_for_the_rest(self):
         s = Setting.from_dict({"key": "oauth_grant_days", "value": None, "default": None, "explicit": False,
@@ -344,6 +369,13 @@ class Core:
         self.assertTrue(slow.timed_out)
         self.assertEqual(slow.returncode, 124)
 
+    def test_update_sends_only_the_limits_given_and_reads_the_answer_as_a_sandbox(self):
+        box = self.sandbox().update("work", memory_mb=2048, ttl_seconds=0)
+        self.assertEqual(self.fake.inner[-1]["arguments"], {"name": "work", "memory_mb": 2048, "ttl_seconds": 0})
+        self.assertEqual((box.name, box.memory_mb, box.extra["applied"]), ("work", 2048, {"memory_mb": "live", "ttl_seconds": "applied"}))
+        with self.assertRaises(RemoteError):
+            self.sandbox().update("nope", cpus=1)
+
     def test_arguments_left_as_none_are_not_sent(self):
         self.sandbox().run("echo hi")
         self.assertEqual(self.fake.inner[-1]["arguments"], {"command": "echo hi"})
@@ -399,6 +431,25 @@ class TestAdmin(WithRouter):
         [alice] = self.admin().identities()
         self.assertEqual((alice.name, alice.grants, alice.accounts), ("alice", ("*",), ("github:alice",)))
         self.assertEqual([c.name for c in alice.connections], ["claude"])
+
+    def test_connections_are_keyed_by_identity_and_merge_stored_with_seen(self):
+        out = self.admin().connections()
+        self.assertEqual(list(out), ["alice"])
+        by = {c.name: c for c in out["alice"]}
+        self.assertEqual(sorted(by), ["chatgpt", "claude"])
+        self.assertEqual((by["claude"].stored, by["chatgpt"].stored, by["chatgpt"].first_seen), (True, False, 1_900_000_000))
+
+    def test_an_old_router_has_no_connections_route(self):
+        self.fake.connections_route = False
+        with self.assertRaises(CtlError):
+            self.admin().connections()
+
+    def test_the_catalog_asks_for_a_load_only_when_told_to(self):
+        a = self.admin()
+        self.assertEqual([s.name for s in a.catalog()], ["demo", "files", "sandbox"])
+        self.assertEqual(self.fake.catalog_queries, [""])
+        self.assertEqual([t.name for s in a.catalog(load=True) if s.name == "demo" for t in s.tools], ["add"])
+        self.assertEqual(self.fake.catalog_queries, ["", "load=1"])
 
     def test_set_identity_keeps_what_was_not_given(self):
         a = self.admin()

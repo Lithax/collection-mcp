@@ -99,6 +99,19 @@ class FakeRouter:
                                                                                 "disabled": False}}}}
         self.profiles: dict[str, Any] = {"lean": {"expose": ["call"], "exposable": ["sandbox.*"], "alias": {}}}
         self.token_records: dict[str, dict[str, Any]] = {}
+        # connections that only signed in (identity -> name -> {first, last}); GET /admin/connections merges them in
+        self.seen: dict[str, dict[str, dict[str, int]]] = {
+            "alice": {"chatgpt": {"first": 1_900_000_000, "last": 1_900_003_600}}}
+        self.connections_route = True  # False: a router that predates GET /admin/connections (plain 404)
+        self.catalog: dict[str, dict[str, Any]] = {  # `unread` tools show up once a request says load=1
+            "sandbox": {"description": "Sandboxes", "disabled": False, "loaded": True, "error": None, "unread": [],
+                        "tools": [{"name": "sandbox_list", "description": "List sandboxes."},
+                                  {"name": "run_command", "description": "Run a shell command."}]},
+            "files": {"description": "", "disabled": True, "loaded": False, "error": None, "unread": [], "tools": []},
+            "demo": {"description": "Demo", "disabled": False, "loaded": False, "error": None, "tools": [],
+                     "unread": [{"name": "add", "description": "Add numbers."}]},
+        }
+        self.catalog_queries: list[str] = []  # the query string of every GET /admin/catalog
         self.settings_set: dict[str, int] = {}  # what PUT /admin/settings stored (the rest is the default)
         self.slow_seconds = 0.0  # a `slow` tool call sleeps this long
         self._pending: dict[int, queue.Queue] = {}
@@ -180,6 +193,7 @@ class FakeRouter:
 
     def _route(self, h: BaseHTTPRequestHandler, method: str) -> None:
         path = h.path.split("?")[0]
+        h.query = h.path.partition("?")[2]  # the handlers that care (the catalog) read it from here
         raw = h.rfile.read(int(h.headers.get("Content-Length") or 0)) if method in ("POST", "PUT") else b""
         self.requests.append((method, path))
         if path == "/mcp":
@@ -334,6 +348,32 @@ class FakeRouter:
                 return text(f"{name} extended by {a.get('seconds')}s")
             del self.sandboxes[name]
             return text(f"destroyed {name}")
+        if tool == "sandbox_update":
+            name = a.get("name") or "work"
+            if name not in self.sandboxes:
+                return self._error(f"no sandbox named '{name}'")
+            changes = {k: a[k] for k in ("cpus", "memory_mb", "pids", "ttl_seconds") if a.get(k) is not None}
+            if not changes:
+                return self._error("nothing to change: give cpus, memory_mb, pids or ttl_seconds")
+            if changes.get("memory_mb", 64) > 4096:
+                return self._error("memory_mb must be between 64 and 4096")
+            box = self.sandboxes[name]
+            if box.get("backend") == "lxc" and any(k in changes for k in ("cpus", "memory_mb", "pids")):
+                return self._error("lxc cannot change cpus, memory or pids after a sandbox is created; "
+                                   "destroy it and create a new one")
+            running = box.get("runtime_state") == "running"
+            applied: dict[str, str] = {}
+            for key in ("cpus", "memory_mb", "pids"):
+                if key in changes:
+                    applied[key] = "unchanged" if box.get(key) == changes[key] else ("live" if running else "saved")
+                    box[key] = changes[key]
+            if "ttl_seconds" in changes:
+                box["expires_in_seconds"] = changes["ttl_seconds"] or None
+                applied["ttl_seconds"] = "applied"
+            reply = {**box, "applied": applied}
+            if "saved" in applied.values():
+                reply["note"] = "saved: the new limits take effect the next time this sandbox starts"
+            return text(json.dumps(reply))
         if tool == "sandbox_create":
             name = a.get("name") or "sbx-1"
             if name in self.sandboxes:
@@ -700,6 +740,11 @@ class FakeRouter:
             status, payload = self._admin_settings(method, parts, body)
         elif kind == "revocations" and method == "GET":
             status, payload = 200, {"revoked": sorted(j for j, t in self.token_records.items() if t.get("revoked"))}
+        elif kind == "connections" and method == "GET" and len(parts) == 2 and self.connections_route:
+            status, payload = 200, {"connections": self._connections_view()}
+        elif kind == "catalog" and method == "GET" and len(parts) == 2:
+            self.catalog_queries.append(getattr(h, "query", ""))
+            status, payload = 200, {"servers": self._catalog_view("load=1" in getattr(h, "query", ""))}
         elif kind == "servers" and method == "GET":
             if len(parts) == 2:
                 status, payload = 200, {"servers": {
@@ -717,6 +762,30 @@ class FakeRouter:
         if payload is None:
             return self._plain(h, 404, "Not Found")  # no such route: Starlette's own plain-text 404
         self._json(h, status, payload)
+
+    def _connections_view(self) -> dict[str, Any]:
+        """Like AuthStore.connections(): stored connections plus the ones only seen, with first/last seen."""
+        out: dict[str, Any] = {}
+        for ident, item in sorted(self.identities.items()):
+            conns: dict[str, Any] = {}
+            for name, c in item.get("connections", {}).items():
+                conns[name] = {"stored": True, "grants": c.get("grants") or None, "profile": c.get("profile"),
+                               "disabled": bool(c.get("disabled"))}
+            for name in self.seen.get(ident, {}):
+                conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False})
+            for name, c in conns.items():
+                s = self.seen.get(ident, {}).get(name, {})
+                c["first_seen"], c["last_seen"] = s.get("first"), s.get("last")
+            out[ident] = dict(sorted(conns.items()))
+        return out
+
+    def _catalog_view(self, load: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, item in sorted(self.catalog.items()):
+            if load and not item["disabled"] and not item["loaded"]:
+                item["loaded"], item["tools"] = True, list(item["unread"])
+            out[name] = {k: v for k, v in item.items() if k != "unread"}
+        return out
 
     def _admin_identities(self, method: str, parts: list[str], body: dict[str, Any]) -> tuple[int, Any]:
         if len(parts) == 2 and method == "GET":

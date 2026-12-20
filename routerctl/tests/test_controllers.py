@@ -183,6 +183,43 @@ class TestSandboxController(ControllerCase):
         self.assertFalse(none.ok)
         self.assertEqual(sorted(self.fake.sandboxes), ["n1", "old", "work"])
 
+    def test_update_changes_limits_and_says_what_happened_to_each(self):
+        r = self.controllers().sandboxes.update("work", cpus=2, memory_mb=2048)
+        self.assertEqual((r.ok, r.kind), (True, "sandboxes"))
+        box = r.data[0]
+        self.assertEqual((box.cpus, box.memory_mb), (2.0, 2048))
+        self.assertEqual(box.extra["applied"], {"cpus": "live", "memory_mb": "live"})
+        self.assertEqual((r.message, r.notes), ("updated work (cpus live, memory_mb live)", ()))
+        self.assertEqual(self.fake.inner[-1]["arguments"], {"name": "work", "cpus": 2.0, "memory_mb": 2048})
+
+    def test_a_stopped_sandbox_keeps_the_limits_for_its_next_start_and_says_so(self):
+        r = self.controllers().sandboxes.update("old", memory_mb=512)
+        self.assertEqual(r.data[0].extra["applied"], {"memory_mb": "saved"})
+        self.assertEqual(len(r.notes), 1)
+        self.assertIn("next time", r.notes[0])
+
+    def test_a_lifetime_of_zero_means_no_limit_and_a_negative_one_is_refused(self):
+        ctl = self.controllers()
+        self.assertTrue(ctl.sandboxes.update("work", ttl_seconds=0).ok)
+        self.assertEqual(self.fake.inner[-1]["arguments"]["ttl_seconds"], 0)
+        sent = len(self.fake.inner)
+        self.failed(ctl.sandboxes.update("work", ttl_seconds=-5), 2)
+        self.assertEqual(len(self.fake.inner), sent)
+
+    def test_update_refuses_nothing_to_change_and_bad_numbers_before_anything_is_sent(self):
+        ctl = self.controllers()
+        self.assertIn("cpus", self.failed(ctl.sandboxes.update("work"), 2).hint)
+        for bad in ({"cpus": 0}, {"memory_mb": -1}, {"pids": 0}, {"memory_mb": 1.5}, {"pids": True}, {"cpus": "2"}):
+            self.failed(ctl.sandboxes.update("work", **bad), 2)
+        self.assertEqual(self.fake.inner, [])
+
+    def test_the_servers_own_refusal_is_kept(self):
+        ctl = self.controllers()
+        self.assertIn("memory_mb must be between", self.failed(ctl.sandboxes.update("work", memory_mb=9999), 1).message)
+        self.assertIn("no sandbox named", self.failed(ctl.sandboxes.update("nope", cpus=1), 1).message)
+        self.fake.sandboxes["work"]["backend"] = "lxc"
+        self.assertIn("lxc cannot", self.failed(ctl.sandboxes.update("work", cpus=2), 1).message)
+
 
 class TestCommandController(ControllerCase):
     def test_the_commands_own_exit_code_rides_on_a_successful_result(self):
@@ -339,6 +376,72 @@ class TestAdminController(ControllerCase):
     def test_a_token_that_may_not_administer_is_exit_3(self):
         r = self.controllers(token="mcpr_user").admin.identities()
         self.assertEqual((r.ok, r.exit_code), (False, 3))
+
+    def test_the_tree_puts_stored_seen_and_token_connections_under_their_identity(self):
+        ctl = self.admin()
+        ctl.admin.issue_token("alice", "ci", label="build")
+        ctl.admin.issue_token("alice", "claude", label="first")
+        r = ctl.admin.tree()
+        self.assertEqual((r.ok, r.kind, r.notes), (True, "tree", ()))
+        self.assertEqual([i.name for i in r.data], ["alice"])
+        alice = r.data[0]
+        self.assertEqual((alice.known, alice.grants, alice.accounts), (True, ("*",), ("github:alice",)))
+        conns = {c.name: c for c in alice.connections}
+        self.assertEqual(list(conns), ["chatgpt", "ci", "claude"])
+        self.assertEqual((conns["claude"].stored, conns["chatgpt"].stored, conns["ci"].stored), (True, False, False))
+        self.assertEqual((conns["chatgpt"].first_seen, conns["chatgpt"].last_seen), (1_900_000_000, 1_900_003_600))
+        self.assertIsNone(conns["claude"].last_seen)
+        self.assertEqual([t.label for t in conns["ci"].tokens], ["build"])
+        self.assertEqual([t.label for t in conns["claude"].tokens], ["first"])
+        self.assertEqual(conns["chatgpt"].tokens, ())
+
+    def test_a_revoked_token_is_listed_after_the_active_ones(self):
+        ctl = self.admin()
+        old = ctl.admin.issue_token("alice", "claude", label="old").data.record.id
+        ctl.admin.issue_token("alice", "claude", label="new")
+        ctl.admin.revoke_token(old)
+        claude = next(c for c in ctl.admin.tree().data[0].connections if c.name == "claude")
+        self.assertEqual([(t.label, t.state()) for t in claude.tokens], [("new", "active"), ("old", "revoked")])
+
+    def test_a_token_of_an_identity_the_router_no_longer_has_still_shows_so_it_can_be_revoked(self):
+        self.fake.token_records["ghost0000001"] = {"identity": "gone", "connection": "old", "use": "mcp", "label": "",
+                                                    "created": 1, "expires": 2_000_000_000, "grants": None,
+                                                    "revoked": False}
+        node = next(i for i in self.admin().admin.tree().data if i.name == "gone")
+        self.assertEqual((node.known, [c.name for c in node.connections]), (False, ["old"]))
+        self.assertEqual([t.id for t in node.connections[0].tokens], ["ghost0000001"])
+
+    def test_a_router_without_the_connections_route_still_gives_a_tree_and_says_what_is_missing(self):
+        self.fake.connections_route = False
+        r = self.admin().admin.tree()
+        self.assertTrue(r.ok, r)
+        self.assertEqual([c.name for c in r.data[0].connections], ["claude"])
+        self.assertEqual(len(r.notes), 1)
+        self.assertIn("update and restart", r.notes[0])
+
+    def test_the_catalog_lists_every_server_and_reads_the_unread_ones_only_when_asked(self):
+        ctl = self.admin()
+        r = ctl.admin.catalog()
+        self.assertEqual((r.ok, r.kind), (True, "catalog"))
+        by = {s.name: s for s in r.data}
+        self.assertEqual(sorted(by), ["demo", "files", "sandbox"])
+        self.assertEqual([t.name for t in by["sandbox"].tools], ["sandbox_list", "run_command"])
+        self.assertEqual((by["demo"].loaded, by["demo"].tools), (False, ()))
+        self.assertTrue(by["files"].disabled)
+        self.assertEqual(self.fake.catalog_queries, [""])
+        loaded = {s.name: s for s in ctl.admin.catalog(load=True).data}
+        self.assertEqual((loaded["demo"].loaded, [t.name for t in loaded["demo"].tools]), (True, ["add"]))
+        self.assertEqual(self.fake.catalog_queries, ["", "load=1"])
+
+    def test_the_catalog_can_be_narrowed_to_one_server(self):
+        ctl = self.admin()
+        self.assertEqual([s.name for s in ctl.admin.catalog(server="sandbox").data], ["sandbox"])
+        self.assertIn("admin servers", self.failed(ctl.admin.catalog(server="nope"), 2).hint)
+
+    def test_the_tree_and_the_catalog_need_an_admin_token(self):
+        ctl = self.controllers(token="mcpr_user")
+        for r in (ctl.admin.tree(), ctl.admin.catalog()):
+            self.assertEqual((r.ok, r.exit_code), (False, 3))
 
 
 class TestConfigController(ControllerCase):

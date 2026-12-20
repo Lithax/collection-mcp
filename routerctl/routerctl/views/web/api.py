@@ -17,14 +17,14 @@ from ...models.types import to_jsonable
 ALLOWED: dict[str, frozenset[str]] = {
     "config": frozenset({"show", "login", "logout", "use"}),
     "router": frozenset({"status", "servers", "tools", "tool", "skills", "restart", "call"}),
-    "sandboxes": frozenset({"list", "show", "create", "start", "stop", "destroy", "extend", "backends", "images",
-                            "pull_image", "remove_image", "set_defaults", "show_defaults"}),
+    "sandboxes": frozenset({"list", "show", "create", "start", "stop", "destroy", "extend", "update", "backends",
+                            "images", "pull_image", "remove_image", "set_defaults", "show_defaults"}),
     "commands": frozenset({"run", "check", "shell_info", "reset_session"}),
     "files": frozenset({"read", "write", "append", "edit", "ls", "tree", "find", "grep", "stat", "mkdir", "move",
                         "copy", "delete", "transfer"}),
     "admin": frozenset({"identities", "set_identity", "remove_identity", "set_connection", "profiles", "set_profile",
                         "tokens", "issue_token", "revoke_token", "revocations", "settings", "set_settings", "servers",
-                        "manifest", "public_key"}),
+                        "manifest", "public_key", "tree", "catalog"}),
 }
 
 # Operations the server answers itself because they need state it keeps (the chat handle of each profile).
@@ -64,6 +64,10 @@ def result_json(result: Result) -> dict[str, Any]:
     data: Any
     if result.kind == "tokens":
         data = [{**to_jsonable(r), "state": r.state()} for r in result.data]
+    elif result.kind == "tree":
+        data = [{**to_jsonable(i), "connections": [
+            {**to_jsonable(c), "tokens": [{**to_jsonable(t), "state": t.state()} for t in c.tokens]}
+            for c in i.connections]} for i in result.data]
     elif result.kind == "token" and result.data is not None:
         data = {"token": result.data.token, "record": {**to_jsonable(result.data.record),
                                                        "state": result.data.record.state()}}

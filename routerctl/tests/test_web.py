@@ -341,6 +341,29 @@ class TestAdminPage(WebCase):
         self.assertIn("BEGIN PUBLIC KEY", key["data"])
         self.assertEqual(self.call("admin.revocations", web=self.admin)["data"], [])
 
+    def test_the_tree_the_page_draws_has_every_field_and_each_tokens_state(self):
+        self.call("admin.issue_token", {"identity": "alice", "connection": "claude", "label": "x"}, web=self.admin)
+        tree = self.call("admin.tree", web=self.admin)
+        self.assertEqual((tree["ok"], tree["kind"], tree["notes"]), (True, "tree", []))
+        alice = tree["data"][0]
+        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "known", "connections"})
+        self.assertEqual([c["name"] for c in alice["connections"]], ["chatgpt", "claude"])
+        seen, stored = alice["connections"]
+        self.assertEqual(set(stored), {"name", "stored", "grants", "profile", "disabled", "first_seen", "last_seen", "tokens"})
+        self.assertEqual((seen["stored"], seen["last_seen"], seen["tokens"]), (False, 1_900_003_600, []))
+        self.assertEqual((stored["stored"], [t["state"] for t in stored["tokens"]]), (True, ["active"]))
+
+    def test_the_catalog_the_selectors_read_has_servers_with_tools(self):
+        catalog = self.call("admin.catalog", web=self.admin)
+        self.assertEqual(catalog["kind"], "catalog")
+        sandbox = next(s for s in catalog["data"] if s["name"] == "sandbox")
+        self.assertEqual(set(sandbox), {"name", "description", "disabled", "loaded", "tools", "error"})
+        self.assertEqual(sandbox["tools"][0], {"name": "sandbox_list", "description": "List sandboxes."})
+        one = self.call("admin.catalog", {"load": True, "server": "demo"}, web=self.admin)
+        self.assertEqual([t["name"] for s in one["data"] for t in s["tools"]], ["add"])
+        unknown = self.call("admin.catalog", {"server": "nope"}, web=self.admin)
+        self.assertEqual((unknown["ok"], unknown["exit_code"]), (False, 2))
+
     def test_a_token_form_sends_seconds_grants_and_use_and_the_secret_is_only_in_the_answer(self):
         issued = self.call("admin.issue_token", {"identity": "alice", "connection": "ci", "use": "admin",
                                                  "label": "", "ttl_seconds": 2592000, "grants": ["sandbox.*", "files.read"]},
@@ -480,6 +503,18 @@ class TestSandboxPages(WebCase):
         gone = self.call("sandboxes.destroy", {"name": "form"})
         self.assertTrue(gone["ok"], gone)
         self.assertNotIn("form", self.fake.sandboxes)
+
+    def test_the_edit_dialog_changes_limits_and_the_page_reads_what_happened_to_each(self):
+        done = self.call("sandboxes.update", {"name": "work", "cpus": 2, "memory_mb": 2048})
+        self.assertTrue(done["ok"], done)
+        box = done["data"][0]
+        self.assertEqual((box["cpus"], box["memory_mb"]), (2.0, 2048))
+        self.assertEqual(box["extra"]["applied"], {"cpus": "live", "memory_mb": "live"})
+        later = self.call("sandboxes.update", {"name": "old", "pids": 64})
+        self.assertEqual(later["data"][0]["extra"]["applied"], {"pids": "saved"})
+        self.assertEqual(len(later["notes"]), 1)
+        refused = self.call("sandboxes.update", {"name": "work"})
+        self.assertEqual((refused["ok"], refused["exit_code"]), (False, 2))
 
     def test_a_bad_environment_line_is_a_usage_error_and_nothing_is_created(self):
         bad = self.call("sandboxes.create", {"name": "nope", "env": ["not an assignment"]})

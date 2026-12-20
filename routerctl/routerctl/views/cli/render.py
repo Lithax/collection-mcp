@@ -186,6 +186,10 @@ def _sandbox_detail(box: Sandbox) -> list[str]:
         ("network", box.network), ("ports", joined(box.ports)), ("workdir", box.workdir), ("limits", joined(limits)),
         ("preset", box.profile), ("env", joined(box.env_names)), ("expires in", _left(box.expires_in_seconds))]
     for key, value in box.extra.items():
+        if key == "note":
+            continue                      # the controller shows it as a note
+        if key == "applied" and isinstance(value, dict):
+            value = ", ".join(f"{k} {v}" for k, v in value.items())
         rows.append((key, value if isinstance(value, str) else json.dumps(value)))
     lines = pairs(rows)
     if box.mounts:
@@ -248,6 +252,56 @@ def _identities(data: list[Any], term: Terminal, layout: str | None) -> None:
                 term.say(f"    {conn.name}" + (f"  ({extra})" if extra else ""))
 
 
+def _tree(data: list[Any], term: Terminal, layout: str | None) -> None:
+    """Identities -> connections -> tokens, drawn with plain ASCII so any terminal and any pipe copes."""
+    if not data:
+        term.note("no identities")
+        return
+    for i, ident in enumerate(data):
+        if i:
+            term.say()
+        bits = ["disabled" if ident.disabled else "", "not an identity of this router any more" if not ident.known else "",
+                f"grants {joined(ident.grants)}" if ident.grants else "",
+                f"accounts {joined(ident.accounts)}" if ident.accounts else ""]
+        extra = "; ".join(b for b in bits if b)
+        term.say(ident.name + (f"  ({extra})" if extra else ""))
+        if not ident.connections:
+            term.say("`-- (no connections)")
+        for n, conn in enumerate(ident.connections):
+            last = n == len(ident.connections) - 1
+            cbits = ["" if conn.stored else "not stored", f"tool profile {conn.profile}" if conn.profile else "",
+                     f"grants {joined(conn.grants)}" if conn.grants else "", "disabled" if conn.disabled else "",
+                     f"last seen {when(conn.last_seen)}" if conn.last_seen else "never seen signing in"]
+            term.say(("`-- " if last else "|-- ") + conn.name + "  (" + "; ".join(b for b in cbits if b) + ")")
+            pad = "    " if last else "|   "
+            for m, t in enumerate(conn.tokens):
+                label = f"  {clip(t.label, 30)}" if t.label else ""
+                term.say(f"{pad}{'`-- ' if m == len(conn.tokens) - 1 else '|-- '}token {t.id}  {t.use}  {t.state()}"
+                         f"  expires {when(t.expires)}{label}")
+
+
+def _catalog(data: list[Any], term: Terminal, layout: str | None) -> None:
+    if not data:
+        term.note("no servers are configured")
+        return
+    for i, s in enumerate(data):
+        if i:
+            term.say()
+        flags = [name for name, on in (("disabled", s.disabled),) if on]
+        term.say(s.name + (f"  ({', '.join(flags)})" if flags else "") + (f"  {clip(s.description, 60)}" if s.description else ""))
+        if s.error:
+            term.say(f"  error: {s.error}")
+        elif s.disabled:
+            continue
+        elif not s.loaded:
+            term.say("  tools not read yet (add --load to read them)")
+        elif not s.tools:
+            term.say("  no tools")
+        else:
+            for line in table(("TOOL", "DESCRIPTION"), [(t.name, clip(t.description, 80)) for t in s.tools]):
+                term.say("  " + line)
+
+
 def _profiles(data: list[Any], term: Terminal, layout: str | None) -> None:
     if not data:
         term.note("no router profiles")
@@ -308,6 +362,7 @@ _RENDERERS: dict[str, Renderer] = {
     "status": _status, "config": _config, "handle": _handle,
     "servers": _servers, "configured": _configured, "tools": _tools, "tool": _as_json, "skills": _text,
     "sandboxes": _sandboxes, "backends": _as_json, "exec": _exec, "check": _as_json, "text": _text,
-    "identities": _identities, "profiles": _profiles, "settings": _settings, "tokens": _tokens, "token": _token,
+    "identities": _identities, "tree": _tree, "catalog": _catalog, "profiles": _profiles, "settings": _settings,
+    "tokens": _tokens, "token": _token,
     "revocations": _lines, "manifest": _as_json, "key": _key,
 }

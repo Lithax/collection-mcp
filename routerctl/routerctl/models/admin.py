@@ -17,7 +17,8 @@ from typing import Any, Callable
 from .. import __version__
 from ..errors import AuthError, CtlError, RemoteError, TransportError
 from .mcp_http import make_opener
-from .types import Connection, ConfiguredServer, Identity, IssuedToken, Profile, Setting, TokenRecord
+from .types import (CatalogServer, ConfiguredServer, Connection, ConnectionNode, Identity, IssuedToken, Profile,
+                    Setting, TokenRecord)
 
 Debug = Callable[[str], None]
 
@@ -61,6 +62,13 @@ class AdminGateway:
         body = _clean(grants=grants, profile=profile, disabled=disabled)
         path = f"/admin/identities/{_seg(identity)}/connections/{_seg(name)}"
         return Connection.from_dict(name, self._send("PUT", path, body))
+
+    def connections(self) -> dict[str, list[ConnectionNode]]:
+        """Every connection of every identity: the stored ones plus those that only signed in (named by the worker, the
+        bridge or the sign-in, so nobody ever created them). Keyed by identity name."""
+        data = self._object(self._send("GET", "/admin/connections"), "connections", dict)
+        return {ident: [ConnectionNode.from_dict(name, d) for name, d in sorted(conns.items())]
+                for ident, conns in sorted(data.items()) if isinstance(conns, dict)}
 
     # -- router profiles -------------------------------------------------------------------------
     def profiles(self) -> list[Profile]:
@@ -117,6 +125,12 @@ class AdminGateway:
         """The servers in servers.json (the router answers with an object keyed by name)."""
         data = self._object(self._send("GET", "/admin/servers"), "servers", dict)
         return [ConfiguredServer.from_dict(name, d) for name, d in sorted(data.items())]
+
+    def catalog(self, *, load: bool = False) -> list[CatalogServer]:
+        """Every configured server with the tools it offers. With `load` the router reads servers it has not read yet
+        (it starts a stopped one, as the first `describe` by anybody would)."""
+        data = self._object(self._send("GET", "/admin/catalog" + ("?load=1" if load else "")), "servers", dict)
+        return [CatalogServer.from_dict(name, d) for name, d in sorted(data.items())]
 
     def manifest(self, server: str) -> Any:
         """The upstream's own manifest document, or None for a server that has none (stdio)."""

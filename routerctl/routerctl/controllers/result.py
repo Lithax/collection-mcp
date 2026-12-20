@@ -22,6 +22,8 @@ a layout without guessing:
   check           parsed JSON from check_command or shell_info
   text            str: file contents, a directory listing, a diff, a server's own words
   identities      list[Identity]
+  tree            list[IdentityNode]: identities with their connections (stored and seen) and each one's tokens
+  catalog         list[CatalogServer]: every configured server with the tools it offers (admin API)
   profiles        list[Profile]
   settings        list[Setting]: the router's lifetimes (token ceiling and default, sign-in), with what is in effect
   tokens          list[TokenRecord]

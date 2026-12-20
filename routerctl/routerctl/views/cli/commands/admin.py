@@ -29,6 +29,14 @@ def _disable_options(p: argparse.ArgumentParser) -> None:
 
 
 # -- identities and connections ----------------------------------------------------------------------------
+@COMMANDS.add("admin tree", "show identities, their connections and each one's tokens as a tree",
+              description="Every identity with its connections and, under each connection, the tokens issued for it. A\n"
+                          "connection that only signed in (the worker, the bridge or the sign-in named it: claude, chatgpt)\n"
+                          "is listed too, marked 'not stored', with when it was last seen.")
+def admin_tree(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
+    return ctl.admin.tree()
+
+
 @COMMANDS.add("admin identities", "list identities with their connections")
 def admin_identities(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
     return ctl.admin.identities()
@@ -208,6 +216,21 @@ def admin_setting_set(ctl: Controllers, a: argparse.Namespace, term: Terminal) -
 
 
 # -- servers and keys --------------------------------------------------------------------------------------
+def _catalog_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("server", nargs="?", help="only this server")
+    p.add_argument("--load", action="store_true",
+                   help="make the router read the tools of servers it has not read yet (it starts a stopped server)")
+
+
+@COMMANDS.add("admin catalog", "list every server with the tools it offers", configure=_catalog_args,
+              description="What the router's servers offer, with no grants applied (an admin token sees everything): the\n"
+                          "list to choose grants, aliases and expose patterns from. A server the router has not read yet\n"
+                          "shows no tools until you add --load.",
+              epilog="example:\n  routerctl admin catalog sandbox --load")
+def admin_catalog(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
+    return ctl.admin.catalog(load=a.load, server=a.server)
+
+
 @COMMANDS.add("admin servers", "list the servers as servers.json configures them")
 def admin_servers(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
     return ctl.admin.servers()

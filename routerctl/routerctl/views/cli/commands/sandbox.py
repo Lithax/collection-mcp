@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 
 from ....controllers import Controllers, Result
-from ..args import add_sandbox, duration, positive_float, positive_int, shell_words
+from ..args import add_sandbox, duration, lifetime, positive_float, positive_int, shell_words
 from ..registry import Registry
 from ..terminal import Terminal
 
@@ -90,6 +90,26 @@ def _extend_args(p: argparse.ArgumentParser) -> None:
 @COMMANDS.add("sandbox extend", "give a sandbox with a lifetime more time", configure=_extend_args)
 def sandbox_extend(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
     return ctl.sandboxes.extend(a.by, a.name)
+
+
+def _edit_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("name", nargs="?", help="a sandbox (default: the default sandbox)")
+    p.add_argument("--cpus", type=positive_float, metavar="N", help="new CPU limit, for example 0.5 or 2")
+    p.add_argument("--memory", dest="memory_mb", type=positive_int, metavar="MB", help="new memory limit in MiB")
+    p.add_argument("--pids", type=positive_int, metavar="N", help="new maximum number of processes")
+    p.add_argument("--ttl", dest="ttl_seconds", type=lifetime, metavar="DURATION",
+                   help="new lifetime counted from now, for example 4h; 'none' for no time limit if the server allows it")
+
+
+@COMMANDS.add(
+    "sandbox edit", "change the cpus, memory, processes or lifetime of a sandbox", configure=_edit_args, layout="detail",
+    description="Change the limits of a sandbox that exists, inside the server's ceilings. docker applies cpus, memory and\n"
+                "pids at once; qemu at the next start (the answer says 'saved'); lxc cannot. The disk, network, ports,\n"
+                "folder mappings and image are fixed when a sandbox is created. Needs a sandbox server that has the\n"
+                "sandbox_update tool.",
+    epilog="examples:\n  routerctl sandbox edit work --memory 2048 --cpus 2\n  routerctl sandbox edit work --ttl 8h")
+def sandbox_edit(ctl: Controllers, a: argparse.Namespace, term: Terminal) -> Result:
+    return ctl.sandboxes.update(a.name, cpus=a.cpus, memory_mb=a.memory_mb, pids=a.pids, ttl_seconds=a.ttl_seconds)
 
 
 @COMMANDS.add("sandbox backends", "show the backends, ceilings and mounts your identity may use")

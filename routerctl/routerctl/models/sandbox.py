@@ -81,6 +81,13 @@ class SandboxGateway:
     def extend(self, seconds: int, name: str | None = None) -> str:
         return self._text("sandbox_extend", seconds=seconds, name=name).strip()
 
+    def update(self, name: str | None = None, *, cpus: float | None = None, memory_mb: int | None = None,
+               pids: int | None = None, ttl_seconds: int | None = None) -> Sandbox:
+        """Change the limits of a sandbox that exists. The answer is the sandbox as it is now; what happened to each
+        field (live, saved for the next start, applied) is under `extra["applied"]`. ttl_seconds=0 means no limit."""
+        return Sandbox.from_dict(self._json("sandbox_update", name=name, cpus=cpus, memory_mb=memory_mb, pids=pids,
+                                            ttl_seconds=ttl_seconds))
+
     def images(self, backend: str | None = None) -> Any:
         return self._json("image_list", backend=backend)
 

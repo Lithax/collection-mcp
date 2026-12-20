@@ -5,16 +5,49 @@ seconds (a view turns "30d" into 2592000 with units.parse_duration before it get
 """
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
-from ..errors import UsageError
+from ..errors import RemoteError, TransportError, UsageError
 from ..models.admin import TOKEN_USES
-from ..models.types import Setting
+from ..models.types import ConnectionNode, Identity, IdentityNode, Setting, TokenRecord
 from ..units import parse_duration
 from .context import Context
 from .result import Controller, Result
 
 _RESET_WORDS = ("default", "reset", "none")
+
+
+def build_tree(identities: list[Identity], seen: dict[str, list[ConnectionNode]],
+               tokens: list[TokenRecord]) -> list[IdentityNode]:
+    """Merge the three views the admin API gives (stored identities, connections that signed in, tokens) into one tree.
+
+    A connection appears if it is stored, was seen, or holds a token. Tokens active first, then the dead ones."""
+    by_who: dict[tuple[str, str], list[TokenRecord]] = {}
+    for t in tokens:
+        by_who.setdefault((t.identity, t.connection), []).append(t)
+
+    def build(name: str, conns: dict[str, ConnectionNode]) -> tuple[ConnectionNode, ...]:
+        for (who, conn), _ in by_who.items():
+            if who == name:
+                conns.setdefault(conn, ConnectionNode(name=conn))
+        out = []
+        for cname, node in sorted(conns.items()):
+            mine = sorted(by_who.get((name, cname), []), key=lambda t: (t.state() != "active", t.id))
+            out.append(dataclasses.replace(node, tokens=tuple(mine)))
+        return tuple(out)
+
+    nodes: list[IdentityNode] = []
+    for ident in sorted(identities, key=lambda i: i.name):
+        conns = {c.name: ConnectionNode(name=c.name, stored=True, grants=c.grants, profile=c.profile,
+                                        disabled=c.disabled) for c in ident.connections}
+        conns.update({n.name: n for n in seen.get(ident.name, [])})  # the same, plus when it was first and last seen
+        nodes.append(IdentityNode(name=ident.name, grants=ident.grants, accounts=ident.accounts,
+                                  disabled=ident.disabled, connections=build(ident.name, conns)))
+    known = {i.name for i in identities}
+    for name in sorted({t.identity for t in tokens} - known):
+        nodes.append(IdentityNode(name=name or "(none)", known=False, connections=build(name, {})))
+    return nodes
 
 
 def _need(value: str, what: str) -> None:
@@ -47,6 +80,33 @@ def _setting_value(spec: Setting, raw: Any) -> int | None:
 class Admin(Controller):
     def __init__(self, ctx: Context):
         self.ctx = ctx
+
+    # -- the whole picture: identities -> connections -> tokens
+    def tree(self) -> Result:
+        """Every identity with its connections (stored ones and those that only signed in) and each one's tokens.
+
+        A router that predates the connections route still gives the stored connections and the tokens; a note says
+        what is missing."""
+        identities = self.ctx.admin.identities()
+        tokens = self.ctx.admin.tokens()
+        notes: tuple[str, ...] = ()
+        try:
+            seen = self.ctx.admin.connections()
+        except (TransportError, RemoteError):
+            seen = {}
+            notes = ("this router does not list the connections that signed in (update and restart it): only connections "
+                     "with settings, and those that hold a token, are shown",)
+        return Result.success("tree", build_tree(identities, seen, tokens), notes=notes)
+
+    # -- what the router's servers offer, for pickers and for reading
+    def catalog(self, *, load: bool = False, server: str | None = None) -> Result:
+        """Every configured server with its tools. `load` makes the router read servers it has not read yet."""
+        servers = self.ctx.admin.catalog(load=load)
+        if server:
+            servers = [s for s in servers if s.name == server]
+            if not servers:
+                raise UsageError(f"the router has no server {server!r}", hint="see: routerctl admin servers")
+        return Result.success("catalog", servers)
 
     # -- identities and connections
     def identities(self) -> Result:

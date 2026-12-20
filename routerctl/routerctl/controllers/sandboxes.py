@@ -64,6 +64,35 @@ class Sandboxes(Controller):
             raise UsageError("the extension must be more than zero seconds")
         return Result.info(self.ctx.sandbox.extend(seconds, name))
 
+    def update(self, name: str | None = None, *, cpus: float | None = None, memory_mb: int | None = None,
+               pids: int | None = None, ttl_seconds: int | None = None) -> Result:
+        """Change cpus, memory, pids and/or the lifetime of a sandbox that exists (ttl_seconds=0: no time limit).
+
+        The server checks its own ceilings. docker applies the limits at once, qemu at the next start, lxc cannot: the
+        result says which, field by field."""
+        values = {"cpus": cpus, "memory_mb": memory_mb, "pids": pids, "ttl_seconds": ttl_seconds}
+        if all(v is None for v in values.values()):
+            raise UsageError("nothing to change", hint="give cpus, memory_mb, pids and/or ttl_seconds")
+        for key, value in values.items():
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise UsageError(f"{key} must be a number")
+            if key != "cpus" and value != int(value):
+                raise UsageError(f"{key} must be a whole number")
+            if (key == "ttl_seconds" and value < 0) or (key != "ttl_seconds" and value <= 0):
+                raise UsageError(f"{key} must be more than zero" if key != "ttl_seconds"
+                                 else "ttl_seconds must not be negative (0 means no time limit)")
+        box = self.ctx.sandbox.update(name, cpus=None if cpus is None else float(cpus),
+                                      memory_mb=None if memory_mb is None else int(memory_mb),
+                                      pids=None if pids is None else int(pids),
+                                      ttl_seconds=None if ttl_seconds is None else int(ttl_seconds))
+        applied = box.extra.get("applied")
+        done = ", ".join(f"{k} {v}" for k, v in applied.items()) if isinstance(applied, dict) and applied else ""
+        notes = (str(box.extra["note"]),) if box.extra.get("note") else ()
+        return Result.success("sandboxes", [box], message=f"updated {box.name}" + (f" ({done})" if done else ""),
+                              notes=notes)
+
     def backends(self) -> Result:
         return Result.success("backends", self.ctx.sandbox.backends())
 

@@ -479,6 +479,39 @@ class TestSandboxes(RouterCase):
         self.assertEqual(self.run_cli("sandbox", "destroy", "old").out, "destroyed old\n")
         self.assertNotIn("old", self.fake.sandboxes)
 
+    def test_edit_changes_limits_and_shows_the_sandbox_as_it_is_now(self):
+        r = self.run_cli("sandbox", "edit", "work", "--memory", "2048", "--cpus", "2", "--pids", "100", "--ttl", "8h")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("updated work (cpus live, memory_mb live, pids live, ttl_seconds applied)", r.err)
+        self.assertRegex(r.out, r"(?m)^name:\s+work$")
+        self.assertRegex(r.out, r"(?m)^applied:\s+cpus live, memory_mb live, pids live, ttl_seconds applied$")
+        self.assertEqual(self.fake.inner[-1]["arguments"],
+                         {"name": "work", "cpus": 2.0, "memory_mb": 2048, "pids": 100, "ttl_seconds": 28800})
+        self.assertEqual((self.fake.sandboxes["work"]["memory_mb"], self.fake.sandboxes["work"]["pids"]), (2048, 100))
+
+    def test_edit_ttl_none_means_no_time_limit(self):
+        self.assertEqual(self.run_cli("sandbox", "edit", "work", "--ttl", "none").code, 0)
+        self.assertEqual(self.fake.inner[-1]["arguments"]["ttl_seconds"], 0)
+
+    def test_edit_on_a_stopped_sandbox_says_the_limits_wait_for_the_next_start(self):
+        r = self.run_cli("sandbox", "edit", "old", "--memory", "512")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("next time this sandbox starts", r.err)
+        self.assertRegex(r.out, r"(?m)^applied:\s+memory_mb saved$")
+
+    def test_edit_with_nothing_to_change_or_a_bad_value_is_exit_2_and_sends_nothing(self):
+        for argv in (("sandbox", "edit", "work"), ("sandbox", "edit", "work", "--cpus", "0"),
+                     ("sandbox", "edit", "work", "--memory", "lots"), ("sandbox", "edit", "work", "--ttl", "soon")):
+            with self.subTest(argv=argv):
+                r = self.run_cli(*argv)
+                self.assertEqual((r.code, r.out), (2, ""))
+        self.assertEqual(self.fake.inner, [])
+
+    def test_edit_keeps_the_servers_refusal(self):
+        r = self.run_cli("sandbox", "edit", "work", "--memory", "9999")
+        self.assertEqual((r.code, r.out), (1, ""))
+        self.assertIn("memory_mb must be between", r.err)
+
     def test_defaults_belong_to_a_handle(self):
         for argv in (("sandbox", "defaults"), ("sandbox", "defaults", "--sandbox", "work")):
             with self.subTest(argv=argv):
@@ -836,6 +869,41 @@ class TestAdmin(RouterCase):
         self.assertEqual((none.code, none.out), (0, "files has no manifest\n"))
         unknown = self.run_admin("admin", "manifest", "ghost")
         self.assertEqual(unknown.code, 1)
+
+    def test_the_tree_shows_identities_connections_and_tokens(self):
+        self.run_admin("admin", "token", "issue", "alice", "ci", "--label", "build")
+        r = self.run_admin("admin", "tree")
+        self.assertEqual((r.code, r.err), (0, ""))
+        self.assertEqual(r.out.splitlines()[0], "alice  (grants *; accounts github:alice)")
+        self.assertIn("|-- chatgpt  (not stored; last seen 2030-03-17 18:46Z", r.out)
+        self.assertRegex(r.out, r"\|-- ci  \(not stored; never seen signing in\)\n"
+                                r"\|   `-- token \w+  mcp  active  expires \S+ \S+ \(in 29d\S*\)  build")
+        self.assertIn("`-- claude  (never seen signing in)", r.out)
+
+    def test_the_tree_as_json(self):
+        doc = self.run_admin("admin", "tree", "--json").json()
+        self.assertEqual((doc["ok"], doc["kind"]), (True, "tree"))
+        self.assertEqual([c["name"] for c in doc["data"][0]["connections"]], ["chatgpt", "claude"])
+
+    def test_a_router_that_predates_the_connections_route_is_told_in_a_note(self):
+        self.fake.connections_route = False
+        r = self.run_admin("admin", "tree")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertIn("update and restart it", r.err)
+        self.assertIn("claude", r.out)
+        self.assertNotIn("chatgpt", r.out)
+
+    def test_the_catalog_lists_tools_and_reads_unread_servers_only_with_load(self):
+        r = self.run_admin("admin", "catalog")
+        self.assertEqual(r.code, 0, r.err)
+        self.assertRegex(r.out, r"(?m)^sandbox  Sandboxes$")
+        self.assertRegex(r.out, r"sandbox_list\s+List sandboxes\.")
+        self.assertRegex(r.out, r"(?m)^files  \(disabled\)$")
+        self.assertRegex(r.out, r"(?m)^demo  Demo\n  tools not read yet \(add --load to read them\)$")
+        loaded = self.run_admin("admin", "catalog", "demo", "--load")
+        self.assertRegex(loaded.out, r"add\s+Add numbers\.")
+        self.assertNotIn("sandbox_list", loaded.out)
+        self.assertEqual(self.run_admin("admin", "catalog", "ghost").code, 2)
 
     def test_the_public_key_needs_no_token_at_all(self):
         r = self.run_cli("admin", "public-key", ROUTERCTL_TOKEN=None)

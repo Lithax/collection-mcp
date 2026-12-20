@@ -365,3 +365,81 @@ class Setting:
         return cls(key=str(d["key"]), value=number("value"), default=number("default"), explicit=bool(d.get("explicit")),
                    unit=str(d.get("unit") or ""), minimum=number("minimum"), maximum=number("maximum"),
                    restart=bool(d.get("restart")), about=str(d.get("about") or ""))
+
+
+# -- connections that signed in, the tree, and the tool catalog (the admin API) ----------------------------------
+@dataclass(frozen=True)
+class ConnectionNode:
+    """One connection of an identity as the admin API reports it.
+
+    A connection is not something an admin has to create: the worker, the bridge and the router's own sign-in invent
+    names such as `claude`. `stored` says auth.json has settings for it (a profile, grants, disabled); one that is
+    only seen has the identity's grants and no profile. `first_seen` / `last_seen` are epoch seconds. `tokens` is filled
+    in by the tree (every token issued for this identity and connection)."""
+
+    name: str
+    stored: bool = False
+    grants: tuple[str, ...] = ()  # narrows the identity's grants; empty = no narrowing
+    profile: str | None = None
+    disabled: bool = False
+    first_seen: int | None = None
+    last_seen: int | None = None
+    tokens: tuple[TokenRecord, ...] = ()
+
+    @classmethod
+    def from_dict(cls, name: str, d: Any) -> "ConnectionNode":
+        d = d if isinstance(d, dict) else {}
+
+        def epoch(key: str) -> int | None:
+            v = d.get(key)
+            return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v else None
+
+        grants = d.get("grants")
+        profile = d.get("profile")
+        return cls(name=name, stored=bool(d.get("stored")),
+                   grants=tuple(str(g) for g in grants) if isinstance(grants, list) else (),
+                   profile=str(profile) if profile else None, disabled=bool(d.get("disabled")),
+                   first_seen=epoch("first_seen"), last_seen=epoch("last_seen"))
+
+
+@dataclass(frozen=True)
+class IdentityNode:
+    """An identity with its connections and, under each, its tokens: the whole Identities -> Connections -> Tokens tree.
+
+    `known` is False for tokens whose identity the router no longer has (a removed identity): they are listed so they
+    can be revoked, under a node that has no grants and no accounts."""
+
+    name: str
+    grants: tuple[str, ...] = ()
+    accounts: tuple[str, ...] = ()
+    disabled: bool = False
+    known: bool = True
+    connections: tuple[ConnectionNode, ...] = ()
+
+
+@dataclass(frozen=True)
+class CatalogTool:
+    name: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class CatalogServer:
+    """A configured server and the tools it offers, as the admin API's catalog lists them (no grants apply: an admin
+    token sees everything). `loaded` is False for a server the router has not read yet; ask with load=True to read it."""
+
+    name: str
+    description: str = ""
+    disabled: bool = False
+    loaded: bool = False
+    tools: tuple[CatalogTool, ...] = ()
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, name: str, d: Any) -> "CatalogServer":
+        d = d if isinstance(d, dict) else {}
+        tools = tuple(CatalogTool(name=str(t["name"]), description=str(t.get("description") or ""))
+                      for t in d.get("tools") or () if isinstance(t, dict) and t.get("name"))
+        err = d.get("error")
+        return cls(name=name, description=str(d.get("description") or ""), disabled=bool(d.get("disabled")),
+                   loaded=bool(d.get("loaded")), tools=tools, error=str(err) if err else None)

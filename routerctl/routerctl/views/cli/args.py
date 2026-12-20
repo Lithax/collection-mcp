@@ -22,6 +22,13 @@ def duration(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{e} ({e.hint})" if e.hint else str(e)) from None
 
 
+def lifetime(text: str) -> int:
+    """A duration as whole seconds, or 'none' / 'never' for 0: no time limit."""
+    if text.strip().lower() in ("none", "never", "off"):
+        return 0
+    return duration(text)
+
+
 def positive_int(text: str) -> int:
     try:
         number = int(text)
