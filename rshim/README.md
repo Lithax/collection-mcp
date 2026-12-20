@@ -25,7 +25,7 @@ r login "https://host/mcp/router" <<< "$MCP_ROUTER_TOKEN"
 
 ## LLM Cheat Sheet
 
-Paste this block (plus `r`) into a new cloud harness prompt:
+A standalone copy-paste version with setup lines is in [`PRIMER.md`](PRIMER.md). Short reference:
 
 ```text
 Use `r` to call the MCP router (run `r skill router` and `r skill sandbox` for full guides):
