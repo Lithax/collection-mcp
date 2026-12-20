@@ -21,6 +21,8 @@ import json
 import os
 import re
 import sys
+import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -47,11 +49,26 @@ _BARE = re.compile(r"[\w./:@+,~-]+")  # printed without quotes
 _EXIT = re.compile(r"exit code:\s*(-?\d+)")
 
 
+def is_secret_key(name: str) -> bool:
+    """True when a header or env var name looks like it carries a secret."""
+    return bool(_SECRET_KEY.search(str(name or "")))
+
+
 def scrub(text: str) -> str:
     """Mask things that look like secrets (best effort)."""
     for pattern, repl in _SCRUBS:
         text = pattern.sub(repl, text)
     return text
+
+
+def infer_level(text: str) -> str:
+    """Best-effort log severity from a message or call outcome."""
+    s = (text or "").strip().lower()
+    if s.startswith("err ") or "error" in s or "failed" in s or "refusing" in s or "exception" in s or "traceback" in s:
+        return "error"
+    if s.startswith("exit ") or s == "cancelled" or "warning" in s or "warn" in s or "not started" in s or "rejected" in s:
+        return "warn"
+    return "info"
 
 
 def _shorten(text: str, limit: int) -> str:
@@ -158,13 +175,122 @@ def resolve_path(value: str | None, default: Path) -> Path | None:
     return Path(os.path.expanduser(value)).absolute()
 
 
+class LogBuffer:
+    """Thread-safe ring buffer of recent router and call log entries for the admin live log view."""
+
+    def __init__(self, maxlen: int = 1000) -> None:
+        self._entries: deque[dict[str, Any]] = deque(maxlen=maxlen)
+        self._seq: int = 0
+        self._lock = threading.Lock()
+
+    @property
+    def seq(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def append(
+        self,
+        message: str,
+        *,
+        source: str = "router",
+        level: str | None = None,
+        ts: str | None = None,
+        target: str | None = None,
+        chat: str | None = None,
+        args: str | None = None,
+        result: str | None = None,
+        ms: int | None = None,
+    ) -> dict[str, Any]:
+        safe_msg = scrub(str(message))
+        if len(safe_msg) > LINE_LIMIT * 2:
+            safe_msg = safe_msg[: LINE_LIMIT * 2 - 1] + "…"
+        entry: dict[str, Any] = {
+            "ts": ts or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": source,
+            "level": level or infer_level(result if result is not None else safe_msg),
+            "message": safe_msg,
+        }
+        if target is not None:
+            entry["target"] = re.sub(r"[^\w.:-]", "?", str(target))[:80]
+        if chat is not None:
+            entry["chat"] = str(chat)[:80]
+        if args is not None:
+            entry["args"] = scrub(str(args))[:LINE_LIMIT]
+        if result is not None:
+            entry["result"] = scrub(str(result))[:ERR_LIMIT + 20]
+        if ms is not None:
+            entry["ms"] = int(ms)
+        with self._lock:
+            self._seq += 1
+            entry["seq"] = self._seq
+            self._entries.append(entry)
+            return dict(entry)
+
+    def query(
+        self,
+        *,
+        after: int = 0,
+        limit: int = 200,
+        source: str | None = None,
+        level: str | None = None,
+        q: str | None = None,
+        server: str | None = None,
+    ) -> dict[str, Any]:
+        limit = max(1, min(int(limit or 200), 500))
+        after = max(0, int(after or 0))
+        src = (source or "").strip().lower() or None
+        lvl = (level or "").strip().lower() or None
+        needle = (q or "").strip().lower() or None
+        srv = (server or "").strip().lower() or None
+        with self._lock:
+            snapshot = list(self._entries)
+            latest = self._seq
+        total = len(snapshot)
+        out: list[dict[str, Any]] = []
+        for item in snapshot:
+            if item["seq"] <= after:
+                continue
+            if src and src != "all" and item.get("source") != src:
+                continue
+            if lvl and lvl != "all" and item.get("level") != lvl:
+                continue
+            if srv:
+                target = str(item.get("target") or "").lower()
+                msg = str(item.get("message") or "").lower()
+                matches_srv = (
+                    target == srv
+                    or target.startswith(srv + ".")
+                    or f"'{srv}'" in msg
+                    or f'"{srv}"' in msg
+                    or f"server {srv}" in msg
+                )
+                if not matches_srv:
+                    continue
+            if needle:
+                hay = " ".join(
+                    str(item.get(k) or "") for k in ("message", "target", "chat", "args", "result", "source")
+                ).lower()
+                if needle not in hay:
+                    continue
+            out.append(dict(item))
+        if len(out) > limit:
+            out = out[-limit:]
+        return {"entries": out, "seq": latest, "total": total}
+
+
 class CallLog:
     """Appends lines to a file. Opens it per write (so deleting or truncating it from outside is fine),
     keeps it private (0600) and never raises: a log that can't be written must not break a call."""
 
-    def __init__(self, path: Path | str | None, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
+    def __init__(
+        self,
+        path: Path | str | None,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        buffer: LogBuffer | None = None,
+    ) -> None:
         self.path = Path(path) if path else None
         self.max_bytes = max_bytes
+        self.buffer = buffer
         self._warned = False
 
     @property

@@ -536,6 +536,13 @@ def make_admin_routes(
     webhooks: Any | None = None,
     on_policy_change: Callable[[], Any] | None = None,
     catalog_fn: Callable[[bool], Awaitable[dict[str, Any]]] | None = None,
+    logs_fn: Callable[..., dict[str, Any]] | None = None,
+    server_status_fn: Callable[[], dict[str, Any]] | None = None,
+    server_config_fn: Callable[[str], dict[str, Any]] | None = None,
+    save_server_fn: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    delete_server_fn: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+    server_action_fn: Callable[[str, str], Awaitable[dict[str, Any]]] | None = None,
+    server_log_fn: Callable[[str, int], dict[str, Any]] | None = None,
 ) -> list[Route]:
     """Build Starlette routes for `/.well-known/router-public-key` and `/admin/*`."""
 
@@ -750,10 +757,33 @@ def make_admin_routes(
         except (rauth.AuthError, ValueError) as e:
             return JSONResponse({"error": str(e)}, status_code=400)
 
+    async def get_logs(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if logs_fn is None:
+            return JSONResponse({"error": "this router does not expose live logs"}, status_code=404)
+        try:
+            after = int(request.query_params.get("after", "0") or 0)
+            limit = int(request.query_params.get("limit", "200") or 200)
+        except ValueError:
+            return JSONResponse({"error": "after and limit must be integers"}, status_code=400)
+        data = logs_fn(
+            after=after,
+            limit=limit,
+            source=request.query_params.get("source") or None,
+            level=request.query_params.get("level") or None,
+            q=request.query_params.get("q") or None,
+            server=request.query_params.get("server") or None,
+        )
+        return JSONResponse(data)
+
     async def list_servers(request: Request) -> JSONResponse:
         auth = _require_admin(request, "read")
         if isinstance(auth, JSONResponse):
             return auth
+        if server_status_fn is not None:
+            return JSONResponse({"servers": server_status_fn()})
         out = {}
         for name, cfg in sorted(load_config_fn().items()):
             out[name] = {
@@ -764,6 +794,77 @@ def make_admin_routes(
                 "skills": bool(cfg.get("skills")),
             }
         return JSONResponse({"servers": out})
+
+    async def get_server_config(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if server_config_fn is None:
+            return JSONResponse({"error": "this router does not expose server config editing"}, status_code=404)
+        name = request.path_params["name"]
+        try:
+            return JSONResponse(server_config_fn(name))
+        except KeyError as e:
+            return JSONResponse({"error": str(e).strip("'")}, status_code=404)
+
+    async def put_server(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "write")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if save_server_fn is None:
+            return JSONResponse({"error": "this router does not support editing servers.json"}, status_code=404)
+        name = request.path_params["name"]
+        try:
+            body = await _read_json(request)
+            entry = body.get("config") if isinstance(body.get("config"), dict) else body
+            result = await save_server_fn(name, entry)
+            return JSONResponse(result)
+        except (rauth.AuthError, ValueError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+
+    async def delete_server(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "write")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if delete_server_fn is None:
+            return JSONResponse({"error": "this router does not support deleting servers"}, status_code=404)
+        name = request.path_params["name"]
+        try:
+            return JSONResponse(await delete_server_fn(name))
+        except KeyError as e:
+            return JSONResponse({"error": str(e).strip("'")}, status_code=404)
+
+    async def server_action(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "write")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if server_action_fn is None:
+            return JSONResponse({"error": "this router does not support server actions"}, status_code=404)
+        name = request.path_params["name"]
+        try:
+            body = await _read_json(request)
+            action = str(body.get("action") or "")
+            return JSONResponse(await server_action_fn(name, action))
+        except KeyError as e:
+            return JSONResponse({"error": str(e).strip("'")}, status_code=404)
+        except ValueError as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+
+    async def get_server_log(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        if server_log_fn is None:
+            return JSONResponse({"error": "this router does not expose server logs"}, status_code=404)
+        name = request.path_params["name"]
+        try:
+            lines = int(request.query_params.get("lines", "200") or 200)
+        except ValueError:
+            return JSONResponse({"error": "lines must be an integer"}, status_code=400)
+        try:
+            return JSONResponse(server_log_fn(name, lines))
+        except KeyError as e:
+            return JSONResponse({"error": str(e).strip("'")}, status_code=404)
 
     async def list_connections(request: Request) -> JSONResponse:
         auth = _require_admin(request, "read")
@@ -822,6 +923,12 @@ def make_admin_routes(
         Route("/admin/revocations", list_revocations, methods=["GET"]),
         Route("/admin/settings", get_settings, methods=["GET"]),
         Route("/admin/settings", put_settings, methods=["PUT"]),
+        Route("/admin/logs", get_logs, methods=["GET"]),
         Route("/admin/servers", list_servers, methods=["GET"]),
+        Route("/admin/servers/{name}", put_server, methods=["PUT"]),
+        Route("/admin/servers/{name}", delete_server, methods=["DELETE"]),
+        Route("/admin/servers/{name}/config", get_server_config, methods=["GET"]),
+        Route("/admin/servers/{name}/action", server_action, methods=["POST"]),
+        Route("/admin/servers/{name}/log", get_server_log, methods=["GET"]),
         Route("/admin/servers/{name}/manifest", server_manifest, methods=["GET"]),
     ]

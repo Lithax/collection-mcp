@@ -513,11 +513,48 @@ class Supervisor:
             if fd is not None:
                 os.close(fd)
 
+    @staticmethod
+    def log_dir() -> Path:
+        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+        return base / "mcp-router" / "logs"
+
+    def log_path(self, name: str) -> Path:
+        return self.log_dir() / f"{_safe_name(name)}.log"
+
+    def read_log(self, name: str, lines: int = 200, max_bytes: int = 65536) -> dict[str, Any]:
+        """Tail a managed server's private log file without following symlinks."""
+        limit = max(1, min(int(lines or 200), 1000))
+        p = self.log_path(name)
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(p, flags)
+        except FileNotFoundError:
+            return {"server": name, "exists": False, "lines": [], "truncated": False}
+        except OSError as e:
+            return {"server": name, "exists": False, "lines": [], "truncated": False, "error": e.strerror or str(e)}
+        try:
+            with os.fdopen(fd, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                truncated = size > max_bytes
+                if truncated:
+                    f.seek(size - max_bytes)
+                data = f.read(max_bytes)
+            text = data.decode("utf-8", "replace")
+            rows = text.splitlines()
+            if truncated and rows:
+                rows = rows[1:]  # drop partial first line
+            if len(rows) > limit:
+                rows = rows[-limit:]
+                truncated = True
+            return {"server": name, "exists": True, "lines": rows, "truncated": truncated}
+        except OSError as e:
+            return {"server": name, "exists": False, "lines": [], "truncated": False, "error": e.strerror or str(e)}
+
     def _open_log(self, name: str) -> int | None:
         """0600 log file in a 0700 directory; never follows symlinks. None on any problem."""
         try:
-            base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-            d = base / "mcp-router" / "logs"
+            d = self.log_dir()
             d.mkdir(parents=True, exist_ok=True, mode=0o700)
             st = os.lstat(d)
             if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:

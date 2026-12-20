@@ -36,12 +36,15 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx2
 import jsonschema
@@ -93,12 +96,16 @@ AUTH_MODE = os.environ.get("ROUTER_AUTH", "off").strip().lower()
 if AUTH_MODE not in ("off", "required"):
     AUTH_MODE = "required" if AUTH_MODE in ("1", "true", "yes", "on") else "off"
 
+RUNTIME_LOG = calllog.LogBuffer(maxlen=1000)
 CALL_LOG = calllog.CallLog(
     calllog.resolve_path(
         os.environ.get("ROUTER_CALL_LOG"), Path(__file__).resolve().parent.parent / ".collab" / "router-calls.log"
     ),
     max_bytes=int(os.environ.get("ROUTER_CALL_LOG_MAX", calllog.DEFAULT_MAX_BYTES)),
+    buffer=RUNTIME_LOG,
 )
+_server_health: dict[str, dict[str, Any]] = {}
+_SECRET_MASK = "••••••"
 
 # Auth store, handles, visibility leases, notice queue, events & webhooks
 STORE = rauth.AuthStore()
@@ -133,7 +140,9 @@ META_TOOLS = {
 
 
 def log(*a: Any) -> None:
-    print("[router]", *a, file=sys.stderr, flush=True)
+    msg = " ".join(str(x) for x in a)
+    RUNTIME_LOG.append(msg, source="router")
+    print("[router]", msg, file=sys.stderr, flush=True)
 
 
 def _auth_mode() -> str:
@@ -205,6 +214,228 @@ def load_config() -> dict[str, dict[str, Any]]:
         return {}
     servers = raw.get("mcpServers", raw)
     return {k: v for k, v in servers.items() if isinstance(v, dict)}
+
+
+def _load_raw_config() -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        raw = json.loads(CONFIG_PATH.read_text())
+    except FileNotFoundError:
+        raw = {"mcpServers": {}}
+    if not isinstance(raw, dict):
+        raise ValueError("servers.json must be a JSON object")
+    if "mcpServers" in raw and isinstance(raw["mcpServers"], dict):
+        return raw, raw["mcpServers"]
+    return raw, raw
+
+
+def _save_raw_config(raw: dict[str, Any]) -> None:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    if CONFIG_PATH.exists():
+        mode = CONFIG_PATH.stat().st_mode & 0o777
+        shutil.copy2(CONFIG_PATH, CONFIG_PATH.with_name(CONFIG_PATH.name + ".bak"))
+    fd, tmp = tempfile.mkstemp(dir=CONFIG_PATH.parent, prefix=CONFIG_PATH.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(raw, f, indent=2)
+            f.write("\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, CONFIG_PATH)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _mask_kv(mapping: Any) -> tuple[dict[str, str], list[str]]:
+    if not isinstance(mapping, dict):
+        return {}, []
+    out: dict[str, str] = {}
+    masked: list[str] = []
+    for k, v in mapping.items():
+        ks, vs = str(k), str(v)
+        is_env_ref = vs.startswith("${") and vs.endswith("}")
+        if vs and not is_env_ref and calllog.is_secret_key(ks):
+            out[ks] = _SECRET_MASK
+            masked.append(ks)
+        else:
+            out[ks] = vs
+    return out, masked
+
+
+def _mask_server_config(cfg: dict[str, Any]) -> tuple[dict[str, Any], list[str], list[str]]:
+    out = dict(cfg)
+    masked_headers: list[str] = []
+    masked_env: list[str] = []
+    if isinstance(cfg.get("headers"), dict):
+        out["headers"], masked_headers = _mask_kv(cfg["headers"])
+    if isinstance(cfg.get("env"), dict):
+        out["env"], masked_env = _mask_kv(cfg["env"])
+    return out, masked_headers, masked_env
+
+
+def _merge_masked_kv(incoming: Any, existing: Any, what: str) -> dict[str, str]:
+    if incoming is None:
+        return {}
+    if not isinstance(incoming, dict):
+        raise ValueError(f"'{what}' must be an object of key/value strings")
+    old = existing if isinstance(existing, dict) else {}
+    out: dict[str, str] = {}
+    for k, v in incoming.items():
+        ks = str(k).strip()
+        if not ks:
+            raise ValueError(f"'{what}' has an empty key")
+        if not isinstance(v, str):
+            raise ValueError(f"'{what}.{ks}' must be a string")
+        if v == _SECRET_MASK and ks in old:
+            out[ks] = str(old[ks])
+        elif v == _SECRET_MASK:
+            raise ValueError(f"'{what}.{ks}' cannot be the mask placeholder for a new entry")
+        else:
+            out[ks] = v
+    return out
+
+
+def _check_str_list(val: Any, what: str) -> list[str]:
+    if not isinstance(val, list):
+        raise ValueError(f"'{what}' must be a list of strings")
+    out: list[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"'{what}' entries must be non-empty strings")
+        out.append(item)
+    return out
+
+
+def _validate_server_entry(name: str, entry: Any, existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    rauth.check_name(name, "server name")
+    if not isinstance(entry, dict):
+        raise ValueError("server config must be a JSON object")
+    old = existing or {}
+    out: dict[str, Any] = {}
+    has_url = bool(str(entry.get("url") or "").strip())
+    has_cmd = bool(str(entry.get("command") or "").strip())
+    has_path = bool(str(entry.get("path") or "").strip())
+    if not (has_url or has_cmd or has_path):
+        raise ValueError("configure either a URL (http/sse), a command (stdio), or a managed project path")
+    if has_url and has_cmd:
+        raise ValueError("choose either 'url' (http/sse) or 'command' (stdio), not both")
+    if has_url:
+        url = str(entry["url"]).strip()
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("'url' must start with http:// or https:// and include a host")
+        out["url"] = url
+        if "transport" in entry and entry["transport"] not in (None, ""):
+            tr = str(entry["transport"]).strip().lower()
+            if tr not in ("http", "sse"):
+                raise ValueError("'transport' for a URL server must be 'http' or 'sse'")
+            if tr == "sse":
+                out["transport"] = "sse"
+        if "sessions" in entry and entry["sessions"] not in (None, ""):
+            sess = str(entry["sessions"]).strip().lower()
+            if sess not in ("auto", "per_client", "shared"):
+                raise ValueError("'sessions' must be 'auto', 'per_client', or 'shared'")
+            if sess != "auto":
+                out["sessions"] = sess
+        if entry.get("manifest_url"):
+            murl = str(entry["manifest_url"]).strip()
+            mp = urlparse(murl)
+            if mp.scheme not in ("http", "https") or not mp.netloc:
+                raise ValueError("'manifest_url' must be an http:// or https:// URL")
+            out["manifest_url"] = murl
+        if entry.get("headers"):
+            headers = _merge_masked_kv(entry["headers"], old.get("headers"), "headers")
+            if headers:
+                out["headers"] = headers
+    if has_cmd:
+        out["command"] = str(entry["command"]).strip()
+    if has_path:
+        out["path"] = str(entry["path"]).strip()
+        if entry.get("entry"):
+            out["entry"] = str(entry["entry"]).strip()
+        if entry.get("module"):
+            out["module"] = str(entry["module"]).strip()
+        if out.get("entry") and out.get("module"):
+            raise ValueError("specify either 'entry' or 'module', not both")
+        if "start_timeout" in entry and entry["start_timeout"] is not None and entry["start_timeout"] != "":
+            st = entry["start_timeout"]
+            if isinstance(st, bool) or not isinstance(st, (int, float)) or not 1 <= float(st) <= 120:
+                raise ValueError("'start_timeout' must be a number between 1 and 120")
+            out["start_timeout"] = int(st) if float(st).is_integer() else float(st)
+        if entry.get("inherit_env"):
+            out["inherit_env"] = _check_str_list(entry["inherit_env"], "inherit_env")
+    if has_cmd or has_path:
+        if entry.get("args"):
+            out["args"] = _check_str_list(entry["args"], "args")
+        if entry.get("env"):
+            env = _merge_masked_kv(entry["env"], old.get("env"), "env")
+            if env:
+                out["env"] = env
+    if has_cmd and entry.get("cwd"):
+        out["cwd"] = str(entry["cwd"]).strip()
+    if entry.get("description"):
+        out["description"] = str(entry["description"]).strip()
+    for bkey in ("disabled", "autostart", "notices"):
+        if entry.get(bkey) is True:
+            out[bkey] = True
+    if "identity_assertion" in entry and entry["identity_assertion"] is not None:
+        if not isinstance(entry["identity_assertion"], bool):
+            raise ValueError("'identity_assertion' must be true or false")
+        out["identity_assertion"] = entry["identity_assertion"]
+    for lkey in ("allow_tools", "deny_tools"):
+        if lkey in entry and entry[lkey] is not None:
+            items = _check_str_list(entry[lkey], lkey)
+            if items or lkey == "allow_tools" and entry[lkey] == []:
+                # Keep empty allow_tools only if explicitly set; omit empty deny_tools
+                if items:
+                    out[lkey] = items
+                elif lkey == "allow_tools" and entry[lkey] == [] and "allow_tools" in old:
+                    out[lkey] = []
+    if "skills" in entry and entry["skills"] is not None:
+        sk = entry["skills"]
+        if isinstance(sk, bool):
+            if sk:
+                out["skills"] = True
+        elif isinstance(sk, dict):
+            pins_raw = sk.get("pins")
+            pins: dict[str, str] = {}
+            if isinstance(pins_raw, dict):
+                for pk, pv in pins_raw.items():
+                    pks, pvs = str(pk).strip(), str(pv).strip()
+                    if not pks or not pvs:
+                        continue
+                    if not pvs.startswith("sha256:"):
+                        raise ValueError(f"skill pin '{pks}' must start with 'sha256:'")
+                    pins[pks] = pvs
+            if sk.get("enable") or pins:
+                out["skills"] = {"enable": bool(sk.get("enable", True)), **({"pins": pins} if pins else {})}
+        else:
+            raise ValueError("'skills' must be a boolean or object")
+    # Preserve any unrecognized extra keys from an existing entry so UI edits never wipe hand-written fields
+    known = set(out) | {
+        "url", "transport", "sessions", "manifest_url", "headers", "command", "args", "env", "cwd",
+        "path", "entry", "module", "start_timeout", "inherit_env", "description", "disabled", "autostart",
+        "notices", "identity_assertion", "allow_tools", "deny_tools", "skills",
+    }
+    for k, v in old.items():
+        if k not in known and k not in entry:
+            out[k] = v
+    return out
+
+
+def _record_server_ok(server: str, latency_ms: int | None = None) -> None:
+    st = _server_health.setdefault(server, {})
+    st["last_ok_at"] = int(time.time())
+    st["last_error"] = None
+    if latency_ms is not None:
+        st["last_latency_ms"] = int(latency_ms)
+
+
+def _record_server_error(server: str, err: BaseException | str) -> None:
+    st = _server_health.setdefault(server, {})
+    msg = calllog.scrub(str(err) or type(err).__name__)
+    st["last_error"] = msg[:300]
+    st["last_error_at"] = int(time.time())
 
 
 def _expand(value: Any) -> Any:
@@ -502,6 +733,21 @@ class Pool:
     def connected(self, name: str) -> bool:
         return any(k[0] == name for k in self._clients)
 
+    def sessions_info(self, name: str) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        out: list[dict[str, Any]] = []
+        for k, e in self._clients.items():
+            if k[0] != name:
+                continue
+            out.append({
+                "identity": k[1],
+                "connection": k[2],
+                "chat_scoped": k[3] is not None,
+                "idle_seconds": max(0, int(now - e.last_used)),
+                "active": len(e.active),
+            })
+        return out
+
     def names(self) -> set[str]:
         return {k[0] for k in self._clients}
 
@@ -773,7 +1019,13 @@ async def _tools_for_server(server: str, *, refresh: bool = False) -> list[Any]:
     async def lister(client: Client, _cfg: dict[str, Any]):
         return await _all_tools(client)
 
-    tools = await with_client(server, lister, shared=True)
+    started = time.monotonic()
+    try:
+        tools = await with_client(server, lister, shared=True)
+    except Exception as e:
+        _record_server_error(server, e)
+        raise
+    _record_server_ok(server, int((time.monotonic() - started) * 1000))
     _catalog[server] = tools
     return tools
 
@@ -815,6 +1067,208 @@ async def _admin_catalog(load: bool) -> dict[str, Any]:
             item["tools"].append({"name": t.name, "description": line[:160]})
         out[name] = item
     return out
+
+
+def _admin_logs(
+    *,
+    after: int = 0,
+    limit: int = 200,
+    source: str | None = None,
+    level: str | None = None,
+    q: str | None = None,
+    server: str | None = None,
+) -> dict[str, Any]:
+    return RUNTIME_LOG.query(after=after, limit=limit, source=source, level=level, q=q, server=server)
+
+
+def _endpoint_summary(cfg: dict[str, Any]) -> str:
+    if "url" in cfg:
+        return str(cfg["url"])
+    if "path" in cfg:
+        target = cfg.get("module") or cfg.get("entry") or ""
+        return f"{cfg['path']}{(' :: ' + str(target)) if target else ''}"
+    if "command" in cfg:
+        parts = [str(cfg["command"])] + [str(a) for a in (cfg.get("args") or [])[:3]]
+        suffix = " …" if len(cfg.get("args") or []) > 3 else ""
+        return " ".join(parts) + suffix
+    return ""
+
+
+def _server_status_row(name: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    sessions = pool.sessions_info(name)
+    health = _server_health.get(name, {})
+    managed = "path" in cfg
+    transport = str(cfg.get("transport") or "http") if "url" in cfg else "stdio"
+    return {
+        "transport": transport,
+        "description": cfg.get("description", ""),
+        "disabled": bool(cfg.get("disabled")),
+        "notices": bool(cfg.get("notices")),
+        "skills": bool(cfg.get("skills")),
+        "connected": bool(sessions),
+        "session_count": len(sessions),
+        "sessions": sessions,
+        "sessions_mode": str(cfg.get("sessions") or "auto") if "url" in cfg else "stdio",
+        "catalog_loaded": name in _catalog,
+        "tool_count": len(_catalog[name]) if name in _catalog else None,
+        "managed": managed,
+        "managed_status": supervisor.status(name) if managed else None,
+        "autostart": bool(cfg.get("autostart")),
+        "endpoint": _endpoint_summary(cfg),
+        "allow_tools": list(cfg.get("allow_tools")) if isinstance(cfg.get("allow_tools"), list) else None,
+        "deny_tools": list(cfg.get("deny_tools")) if isinstance(cfg.get("deny_tools"), list) else [],
+        "last_error": health.get("last_error"),
+        "last_error_at": health.get("last_error_at"),
+        "last_ok_at": health.get("last_ok_at"),
+        "last_latency_ms": health.get("last_latency_ms"),
+    }
+
+
+def _admin_servers_status() -> dict[str, Any]:
+    return {name: _server_status_row(name, cfg) for name, cfg in sorted(load_config().items())}
+
+
+def _admin_server_config(name: str) -> dict[str, Any]:
+    cfg = load_config().get(name)
+    if cfg is None:
+        raise KeyError(f"unknown server '{name}'")
+    masked, masked_headers, masked_env = _mask_server_config(cfg)
+    return {
+        "name": name,
+        "config": masked,
+        "masked_headers": masked_headers,
+        "masked_env": masked_env,
+    }
+
+
+async def _admin_save_server(name: str, entry: dict[str, Any]) -> dict[str, Any]:
+    raw, servers = _load_raw_config()
+    existing = servers.get(name) if isinstance(servers.get(name), dict) else None
+    cleaned = _validate_server_entry(name, entry, existing)
+    servers[name] = cleaned
+    _save_raw_config(raw)
+    # Drop stale connections/catalog if the server config changed or was disabled
+    if existing is None or json.dumps(existing, sort_keys=True) != json.dumps(cleaned, sort_keys=True):
+        _catalog.pop(name, None)
+        await pool.drop(name)
+        if cleaned.get("disabled"):
+            await supervisor.stop(name)
+        EVENT_LOG.emit("tool_refresh", reason="server_updated")
+        log(f"config updated for server '{name}'")
+    masked, masked_headers, masked_env = _mask_server_config(cleaned)
+    return {
+        "name": name,
+        "config": masked,
+        "masked_headers": masked_headers,
+        "masked_env": masked_env,
+        "status": _server_status_row(name, cleaned),
+    }
+
+
+async def _admin_delete_server(name: str) -> dict[str, Any]:
+    raw, servers = _load_raw_config()
+    if name not in servers:
+        raise KeyError(f"unknown server '{name}'")
+    del servers[name]
+    _save_raw_config(raw)
+    _catalog.pop(name, None)
+    _server_health.pop(name, None)
+    await pool.drop(name)
+    await supervisor.stop(name)
+    EVENT_LOG.emit("tool_refresh", reason="server_removed")
+    log(f"removed server '{name}' from servers.json")
+    return {"deleted": name}
+
+
+async def _admin_server_action(name: str, action: str) -> dict[str, Any]:
+    act = (action or "").strip().lower()
+    if act not in ("restart", "stop", "probe", "enable", "disable"):
+        raise ValueError(f"unknown action '{action}': use restart, stop, probe, enable, or disable")
+    cfgs = load_config()
+    cfg = cfgs.get(name)
+    if cfg is None:
+        raise KeyError(f"unknown server '{name}'")
+    if act == "restart":
+        _catalog.pop(name, None)
+        dropped = await pool.drop(name)
+        stopped = await supervisor.stop(name)
+        log(f"admin restarted server '{name}' (dropped={dropped}, stopped={stopped})")
+        msg = f"Restarted '{name}'" + (" (stopped managed process)" if stopped else " (dropped cached sessions)" if dropped else " (cleared cache)")
+        return {"server": name, "action": act, "ok": True, "message": msg, "status": _server_status_row(name, cfg)}
+    if act == "stop":
+        _catalog.pop(name, None)
+        dropped = await pool.drop(name)
+        stopped = await supervisor.stop(name)
+        log(f"admin stopped server '{name}' (dropped={dropped}, stopped={stopped})")
+        msg = f"Stopped '{name}'" if (dropped or stopped) else f"'{name}' was not running"
+        return {"server": name, "action": act, "ok": True, "message": msg, "status": _server_status_row(name, cfg)}
+    if act == "probe":
+        if cfg.get("disabled"):
+            return {
+                "server": name,
+                "action": act,
+                "ok": False,
+                "message": f"'{name}' is disabled",
+                "error": "Enable the server before probing it.",
+                "status": _server_status_row(name, cfg),
+            }
+        started = time.monotonic()
+        try:
+            tools = await _tools_for_server(name, refresh=True)
+            ms = int((time.monotonic() - started) * 1000)
+            log(f"admin probed server '{name}': ok ({len(tools)} tools, {ms}ms)")
+            return {
+                "server": name,
+                "action": act,
+                "ok": True,
+                "message": f"'{name}' responded with {len(tools)} tool(s) in {ms}ms",
+                "tool_count": len(tools),
+                "latency_ms": ms,
+                "status": _server_status_row(name, cfg),
+            }
+        except Exception as e:  # noqa: BLE001
+            ms = int((time.monotonic() - started) * 1000)
+            err = calllog.scrub(str(e) or type(e).__name__)
+            log(f"admin probe failed for server '{name}': {err}")
+            return {
+                "server": name,
+                "action": act,
+                "ok": False,
+                "message": f"'{name}' failed to respond",
+                "error": err[:300],
+                "latency_ms": ms,
+                "status": _server_status_row(name, cfg),
+            }
+    # enable / disable
+    raw, servers = _load_raw_config()
+    cur = servers.get(name)
+    if not isinstance(cur, dict):
+        raise KeyError(f"unknown server '{name}'")
+    want_disabled = act == "disable"
+    if want_disabled:
+        cur["disabled"] = True
+    else:
+        cur.pop("disabled", None)
+    _save_raw_config(raw)
+    if want_disabled:
+        _catalog.pop(name, None)
+        await pool.drop(name)
+        await supervisor.stop(name)
+    EVENT_LOG.emit("tool_refresh", reason="server_updated")
+    log(f"admin {'disabled' if want_disabled else 'enabled'} server '{name}'")
+    return {
+        "server": name,
+        "action": act,
+        "ok": True,
+        "message": f"{'Disabled' if want_disabled else 'Enabled'} '{name}'",
+        "status": _server_status_row(name, cur),
+    }
+
+
+def _admin_server_log(name: str, lines: int = 200) -> dict[str, Any]:
+    if name not in load_config():
+        raise KeyError(f"unknown server '{name}'")
+    return supervisor.read_log(name, lines=lines)
 
 
 class ForwardedTool(Tool):
@@ -1108,14 +1562,12 @@ class RouterMiddleware(Middleware):
         ctx_token = _CALL_CTX.set((who, handle))
         started = time.monotonic()
         result_label = "ERR unknown"
-        log_enabled = CALL_LOG.enabled
-        if log_enabled:
-            target, shown = _log_target(message.name, raw_args)
-            args_str = calllog.summarize_args(shown)
-            if who.anonymous:
-                chat = calllog.chat_tag(_client_scope(_request_ctx()))
-            else:
-                chat = who.key + (f":{handle[3:9]}" if handle else "")
+        target, shown = _log_target(message.name, raw_args)
+        args_str = calllog.summarize_args(shown)
+        if who.anonymous:
+            chat = calllog.chat_tag(_client_scope(_request_ctx()))
+        else:
+            chat = who.key + (f":{handle[3:9]}" if handle else "")
         try:
             reply = await call_next(context)
             # Pop notices queued for this connection/handle (at most once)
@@ -1128,21 +1580,37 @@ class RouterMiddleware(Middleware):
                     meta=reply.meta,
                     is_error=reply.is_error,
                 )
-            if log_enabled:
-                result_label = calllog.outcome(bool(getattr(reply, "is_error", False)), _first_text(reply))
+            result_label = calllog.outcome(bool(getattr(reply, "is_error", False)), _first_text(reply))
+            if "." in target and not target.startswith("router."):
+                srv_name = target.split(".", 1)[0]
+                if result_label.startswith("ERR "):
+                    _record_server_error(srv_name, result_label[4:])
+                elif result_label == "ok":
+                    _record_server_ok(srv_name, int((time.monotonic() - started) * 1000))
             return reply
         except asyncio.CancelledError:
             result_label = "cancelled"
             raise
         except Exception as e:  # noqa: BLE001
             result_label = calllog.error(str(e) or type(e).__name__)
+            if "." in target and not target.startswith("router."):
+                _record_server_error(target.split(".", 1)[0], e)
             raise
         finally:
             _CALL_CTX.reset(ctx_token)
-            if log_enabled:
-                CALL_LOG.write(
-                    calllog.format_line(target, args_str, result_label, int((time.monotonic() - started) * 1000), chat)
-                )
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            line = calllog.format_line(target, args_str, result_label, elapsed_ms, chat)
+            RUNTIME_LOG.append(
+                line,
+                source="call",
+                target=target,
+                chat=chat,
+                args=args_str,
+                result=result_label,
+                ms=elapsed_ms,
+            )
+            if CALL_LOG.enabled:
+                CALL_LOG.write(line)
 
 
 def _is_advertised_name(who: rauth.Principal, name: str) -> bool:
@@ -1857,6 +2325,13 @@ def build_http_app():
             event_log=EVENT_LOG,
             webhooks=WEBHOOKS,
             catalog_fn=_admin_catalog,
+            logs_fn=_admin_logs,
+            server_status_fn=_admin_servers_status,
+            server_config_fn=_admin_server_config,
+            save_server_fn=_admin_save_server,
+            delete_server_fn=_admin_delete_server,
+            server_action_fn=_admin_server_action,
+            server_log_fn=_admin_server_log,
         ),
     ]
     app.router.routes.extend(extra_routes)
