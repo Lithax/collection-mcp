@@ -10,11 +10,15 @@
   import Result from '../Result.svelte';
   import { run } from '../../lib/state.svelte.js';
   import { grantScopeNote, nameProblem, narrowing } from '../../lib/admin.js';
+  import { PROVIDER_GROUPS } from '../../lib/icons.js';
 
-  let { open = $bindable(false), identity = '', connection = null, profiles = [], options = [], onsaved = () => {} } = $props();
+  let { open = $bindable(false), identity = '', connection = null, profiles = [], options = [], groupOptions = PROVIDER_GROUPS, onsaved = () => {} } = $props();
 
+  const CUSTOM_GROUP = '__custom__';
   let name = $state('');
   let profile = $state('');
+  let groupChoice = $state(''); // '' = auto, 'none' = ungrouped, CUSTOM_GROUP = custom input, else group name
+  let customGroup = $state('');
   let mode = $state('keep'); // keep | only | nothing | lift
   let grants = $state([]);
   let disabled = $state(false);
@@ -27,6 +31,12 @@
   const profileOptions = $derived([
     { value: '', label: 'None', hint: 'nothing is listed for it natively' },
     ...profiles.map((p) => ({ value: p.name, label: p.name })),
+  ]);
+  const groupSelectOptions = $derived([
+    { value: '', label: 'Auto (match by name)', hint: 'groups Anthropic, OpenAI, Google, Z.AI, Qwen, DeepSeek' },
+    ...groupOptions.map((g) => ({ value: g, label: g })),
+    { value: 'none', label: 'Other (ungrouped)' },
+    { value: CUSTOM_GROUP, label: 'Custom group…' },
   ]);
   // The router cannot take a narrowing away, only replace it: "remove" is a list that allows everything the identity may.
   const modeOptions = $derived([
@@ -44,6 +54,20 @@
     untrack(() => {
       name = connection?.name ?? '';
       profile = connection?.profile ?? '';
+      const g = typeof connection?.group === 'string' ? connection.group.trim() : '';
+      if (!g) {
+        groupChoice = '';
+        customGroup = '';
+      } else if (g.toLowerCase() === 'none') {
+        groupChoice = 'none';
+        customGroup = '';
+      } else if (groupOptions.includes(g)) {
+        groupChoice = g;
+        customGroup = '';
+      } else {
+        groupChoice = CUSTOM_GROUP;
+        customGroup = g;
+      }
       mode = 'keep';
       grants = [...(connection?.grants ?? [])];
       disabled = !!connection?.disabled;
@@ -61,7 +85,19 @@
       error = problem;
       return;
     }
-    const args = { identity, name: name.trim(), profile, disabled };
+    let group = groupChoice;
+    if (groupChoice === CUSTOM_GROUP) {
+      group = customGroup.trim();
+      if (!group) {
+        error = 'Enter a group name, or choose Auto.';
+        return;
+      }
+      if (group.length > 40 || group.includes('/')) {
+        error = 'Group name must be at most 40 characters and contain no slashes.';
+        return;
+      }
+    }
+    const args = { identity, name: name.trim(), profile, group, disabled };
     if (mode === 'only') {
       if (!grants.length) {
         error = 'Add at least one grant, or choose “Nothing”.';
@@ -102,6 +138,22 @@
         <label class="label" for="connection-profile">Tool profile</label>
         <Pick id="connection-profile" bind:value={profile} options={profileOptions} />
         <p class="hint mt-1">Which tools it sees listed. It never grants anything.</p>
+      </div>
+      <div class="space-y-2">
+        <div>
+          <label class="label" for="connection-group">Group</label>
+          <Pick id="connection-group" bind:value={groupChoice} options={groupSelectOptions} />
+        </div>
+        {#if groupChoice === CUSTOM_GROUP}
+          <input
+            class="input"
+            aria-label="Custom group name"
+            bind:value={customGroup}
+            placeholder="e.g. Local Tools"
+            maxlength="40"
+            autocomplete="off"
+          />
+        {/if}
       </div>
       <div>
         <label class="label" for="connection-mode">What it may do</label>

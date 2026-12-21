@@ -99,6 +99,7 @@ class FakeRouter:
                                                      "connections": {"claude": {"profile": None,
                                                                                 "disabled": False}}}}
         self.profiles: dict[str, Any] = {"lean": {"expose": ["call"], "exposable": ["sandbox.*"], "alias": {}}}
+        self.groups: dict[str, dict[str, Any]] = {}
         self.token_records: dict[str, dict[str, Any]] = {}
         # connections that only signed in (identity -> name -> {first, last}); GET /admin/connections merges them in
         self.seen: dict[str, dict[str, dict[str, int]]] = {
@@ -794,6 +795,8 @@ class FakeRouter:
             status, payload = 200, {"revoked": sorted(j for j, t in self.token_records.items() if t.get("revoked"))}
         elif kind == "connections" and method == "GET" and len(parts) == 2 and self.connections_route:
             status, payload = 200, {"connections": self._connections_view()}
+        elif kind == "groups":
+            status, payload = self._admin_groups(method, parts, body)
         elif kind == "catalog" and method == "GET" and len(parts) == 2:
             self.catalog_queries.append(getattr(h, "query", ""))
             status, payload = 200, {"servers": self._catalog_view("load=1" in getattr(h, "query", ""))}
@@ -923,9 +926,10 @@ class FakeRouter:
             conns: dict[str, Any] = {}
             for name, c in item.get("connections", {}).items():
                 conns[name] = {"stored": True, "grants": c.get("grants"), "profile": c.get("profile"),
-                               "disabled": bool(c.get("disabled"))}
+                               "disabled": bool(c.get("disabled")), "group": c.get("group"), "icon": c.get("icon")}
             for name in self.seen.get(ident, {}):
-                conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False})
+                conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False,
+                                        "group": None, "icon": None})
             for name, c in conns.items():
                 s = self.seen.get(ident, {}).get(name, {})
                 c["first_seen"], c["last_seen"] = s.get("first"), s.get("last")
@@ -951,6 +955,11 @@ class FakeRouter:
             for key in ("grants", "accounts", "disabled"):
                 if body.get(key) is not None:
                     item[key] = body[key]
+            if "icon" in body:
+                if body["icon"]:
+                    item["icon"] = body["icon"]
+                else:
+                    item.pop("icon", None)
             return 200, {"identity": name, **item}
         if len(parts) == 3 and method == "DELETE":
             if self.identities.pop(parts[2], None) is None:
@@ -966,6 +975,12 @@ class FakeRouter:
             for key in ("grants", "profile", "disabled"):
                 if body.get(key) is not None:
                     conn[key] = body[key]
+            for key in ("group", "icon"):
+                if key in body:
+                    if body[key]:
+                        conn[key] = body[key]
+                    else:
+                        conn.pop(key, None)
             return 200, {"identity": parts[2], "connection": parts[4], **conn}
         return 404, None
 
@@ -979,7 +994,32 @@ class FakeRouter:
             for key in ("expose", "exposable", "alias", "auto_expose", "alias_expose"):
                 if body.get(key) is not None:
                     item[key] = body[key]
+            if "icon" in body:
+                if body["icon"]:
+                    item["icon"] = body["icon"]
+                else:
+                    item.pop("icon", None)
             return 200, {"profile": parts[2], **item}
+        return 404, None
+
+    def _admin_groups(self, method: str, parts: list[str], body: dict[str, Any]) -> tuple[int, Any]:
+        if len(parts) == 2 and method == "GET":
+            return 200, {"groups": self.groups}
+        if len(parts) == 3 and method == "PUT":
+            name = urllib.parse.unquote(parts[2]).strip()
+            if not name or name.lower() == "none":
+                return 400, {"error": "invalid group name"}
+            item = dict(self.groups.get(name) or {})
+            if "icon" in body:
+                if body["icon"]:
+                    item["icon"] = body["icon"]
+                else:
+                    item.pop("icon", None)
+            if item:
+                self.groups[name] = item
+            else:
+                self.groups.pop(name, None)
+            return 200, {"group": name, **item}
         return 404, None
 
     def setting(self, key: str) -> int:

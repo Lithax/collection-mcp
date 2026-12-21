@@ -28,12 +28,14 @@
   let treeResult = $state(null);
   let profs = $state(null);
   let cat = $state(null);
+  let groupsResult = $state(null);
   let loading = $state(true);
   let reading = $state(false);
 
   const tree = $derived(treeResult?.ok && Array.isArray(treeResult.data) ? treeResult.data : []);
   const profiles = $derived(profs?.ok && Array.isArray(profs.data) ? profs.data : []);
   const catalog = $derived(cat?.ok && Array.isArray(cat.data) ? cat.data : []);
+  const groups = $derived(groupsResult?.ok && groupsResult.data && typeof groupsResult.data === 'object' ? groupsResult.data : {});
   const unread = $derived(unreadServers(catalog));
   const notes = $derived([
     ...(treeResult?.ok && Array.isArray(treeResult.notes) ? treeResult.notes : []),
@@ -43,7 +45,7 @@
   async function load() {
     loading = true;
     // The catalog is only a help for the grant fields: when the router has no such route the page works without it.
-    [treeResult, profs, cat] = await Promise.all([run('admin.tree'), run('admin.profiles'), run('admin.catalog')]);
+    [treeResult, profs, cat, groupsResult] = await Promise.all([run('admin.tree'), run('admin.profiles'), run('admin.catalog'), run('admin.groups')]);
     loading = false;
   }
   // Servers the router has not started yet are not in the catalog until it reads them; that starts them, so only on request.
@@ -92,7 +94,7 @@
     <Result result={profs && !profs.ok ? profs : null} />
 
     {#if section === 'identities'}
-      <Identities {tree} {notes} {profiles} {catalog} {unread} {reading} onchanged={load} onreadservers={readServers} />
+      <Identities {tree} {notes} {profiles} {catalog} {groups} {unread} {reading} onchanged={load} onreadservers={readServers} />
     {:else if section === 'profiles'}
       <Profiles {profiles} {catalog} {unread} {reading} onchanged={load} onreadservers={readServers} />
     {:else if section === 'settings'}

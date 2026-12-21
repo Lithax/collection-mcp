@@ -8,6 +8,8 @@
   import GrantsPicker from '../pick/GrantsPicker.svelte';
   import Pick from '../pick/Pick.svelte';
   import Result from '../Result.svelte';
+  import AvatarIcon from './AvatarIcon.svelte';
+  import IconPickerDialog from './IconPickerDialog.svelte';
   import UnreadNote from './UnreadNote.svelte';
   import { run } from '../../lib/state.svelte.js';
   import { aliasObject, aliasRows, aliasText, exposeOptions, onOffOf, onOffValue, nameProblem, toolTargets } from '../../lib/admin.js';
@@ -30,6 +32,19 @@
   let aliasExpose = $state('');
   let formError = $state('');
   let outcome = $state(null);
+  let iconDialog = $state({ open: false, profile: null });
+
+  const editProfileIcon = (p) => (iconDialog = { open: true, profile: p });
+  async function saveProfileIcon(icon) {
+    const target = iconDialog.profile;
+    if (!target) return { ok: true };
+    const r = await run('admin.set_profile', { name: target.name, icon });
+    if (r.ok) {
+      outcome = r;
+      await onchanged();
+    }
+    return r;
+  }
 
   const flag = (value) => (value === true ? 'on' : value === false ? 'off' : '');
 
@@ -78,9 +93,19 @@
     <ul class="list">
       {#each profiles as p (p.name)}
         <li class="list-row">
-          <div class="min-w-0 space-y-1">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="font-medium">{p.name}</span>
+          <div class="flex min-w-0 items-start gap-3">
+            <AvatarIcon
+              icon={p.icon}
+              kind="profile"
+              name={p.name}
+              size="md"
+              editable={true}
+              editLabel="Change icon for profile {p.name}"
+              onedit={() => editProfileIcon(p)}
+            />
+            <div class="min-w-0 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-medium">{p.name}</span>
               {#if flag(p.auto_expose)}<span class="badge badge-neutral">auto expose {flag(p.auto_expose)}</span>{/if}
               {#if flag(p.alias_expose)}<span class="badge badge-neutral">alias expose {flag(p.alias_expose)}</span>{/if}
             </div>
@@ -89,6 +114,7 @@
             {#if Object.keys(p.alias ?? {}).length}
               <p class="hint mono break-words whitespace-pre-wrap">{aliasText(p.alias)}</p>
             {/if}
+            </div>
           </div>
           <button class="btn" onclick={() => edit(p)}><Pencil size={16} /> Edit</button>
         </li>
@@ -135,3 +161,12 @@
   </form>
   <Result result={outcome && !outcome.ok ? outcome : outcome ? { ...outcome, data: null } : null} />
 </section>
+
+<IconPickerDialog
+  bind:open={iconDialog.open}
+  title={iconDialog.profile ? `Icon for ${iconDialog.profile.name}` : 'Choose profile icon'}
+  kind="profile"
+  name={iconDialog.profile?.name ?? ''}
+  currentIcon={iconDialog.profile?.icon ?? ''}
+  onsave={saveProfileIcon}
+/>

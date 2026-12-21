@@ -40,10 +40,15 @@ def build_tree(identities: list[Identity], seen: dict[str, list[ConnectionNode]]
     nodes: list[IdentityNode] = []
     for ident in sorted(identities, key=lambda i: i.name):
         conns = {c.name: ConnectionNode(name=c.name, stored=True, grants=c.grants, profile=c.profile,
-                                        disabled=c.disabled) for c in ident.connections}
-        conns.update({n.name: n for n in seen.get(ident.name, [])})  # the same, plus when it was first and last seen
+                                        disabled=c.disabled, group=c.group, icon=c.icon) for c in ident.connections}
+        for n in seen.get(ident.name, []):  # the same, plus when it was first and last seen
+            prev = conns.get(n.name)
+            if prev is not None and (n.group is None and prev.group is not None or n.icon is None and prev.icon is not None):
+                n = dataclasses.replace(n, group=n.group if n.group is not None else prev.group,
+                                        icon=n.icon if n.icon is not None else prev.icon)
+            conns[n.name] = n
         nodes.append(IdentityNode(name=ident.name, grants=ident.grants, accounts=ident.accounts,
-                                  disabled=ident.disabled, connections=build(ident.name, conns)))
+                                  disabled=ident.disabled, icon=ident.icon, connections=build(ident.name, conns)))
     known = {i.name for i in identities}
     for name in sorted({t.identity for t in tokens} - known):
         nodes.append(IdentityNode(name=name or "(none)", known=False, connections=build(name, {})))
@@ -113,10 +118,10 @@ class Admin(Controller):
         return Result.success("identities", self.ctx.admin.identities())
 
     def set_identity(self, name: str, *, grants: list[str] | None = None, accounts: list[str] | None = None,
-                     disabled: bool | None = None) -> Result:
-        """Create or update. What is left out (None) keeps its current value; an empty list clears it."""
+                     disabled: bool | None = None, icon: str | None = None) -> Result:
+        """Create or update. What is left out (None) keeps its current value; an empty list or icon='' clears it."""
         _need(name, "identity name")
-        ident = self.ctx.admin.set_identity(name, grants=grants, accounts=accounts, disabled=disabled)
+        ident = self.ctx.admin.set_identity(name, grants=grants, accounts=accounts, disabled=disabled, icon=icon)
         return Result.success("identities", [ident], message=f"saved identity {ident.name}")
 
     def remove_identity(self, name: str) -> Result:
@@ -124,25 +129,39 @@ class Admin(Controller):
         return Result.info(f"removed identity {self.ctx.admin.remove_identity(name)}")
 
     def set_connection(self, identity: str, name: str, *, grants: list[str] | None = None,
-                       profile: str | None = None, disabled: bool | None = None) -> Result:
+                       profile: str | None = None, disabled: bool | None = None,
+                       group: str | None = None, icon: str | None = None) -> Result:
         """Create or update one connection of an identity (the identity must exist)."""
         _need(identity, "identity name")
         _need(name, "connection name")
-        conn = self.ctx.admin.set_connection(identity, name, grants=grants, profile=profile, disabled=disabled)
+        conn = self.ctx.admin.set_connection(identity, name, grants=grants, profile=profile, disabled=disabled,
+                                             group=group, icon=icon)
         extras = [f"profile {conn.profile}"] if conn.profile else []
         if conn.disabled:
             extras.append("disabled")
         return Result.info(f"saved connection {identity}/{conn.name}" + (f" ({', '.join(extras)})" if extras else ""))
 
     # -- router profiles (what a connection sees; never a grant)
+    def groups(self) -> Result:
+        try:
+            return Result.success("groups", self.ctx.admin.groups())
+        except (TransportError, RemoteError):
+            return Result.success("groups", {})
+
+    def set_group(self, name: str, *, icon: str | None = None) -> Result:
+        _need(name, "group name")
+        item = self.ctx.admin.set_group(name.strip(), icon=icon)
+        return Result.success("groups", {name.strip(): item}, message=f"saved group {name.strip()}")
+
     def profiles(self) -> Result:
         return Result.success("profiles", self.ctx.admin.profiles())
 
     def set_profile(self, name: str, *, expose: list[str] | None = None, exposable: list[str] | None = None,
-                    alias: dict[str, str] | None = None, auto_expose: Any = None, alias_expose: Any = None) -> Result:
+                    alias: dict[str, str] | None = None, auto_expose: Any = None, alias_expose: Any = None,
+                    icon: str | None = None) -> Result:
         _need(name, "profile name")
         prof = self.ctx.admin.set_profile(name, expose=expose, exposable=exposable, alias=alias,
-                                          auto_expose=auto_expose, alias_expose=alias_expose)
+                                          auto_expose=auto_expose, alias_expose=alias_expose, icon=icon)
         return Result.success("profiles", [prof], message=f"saved profile {prof.name}")
 
     # -- tokens

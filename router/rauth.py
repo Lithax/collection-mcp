@@ -52,6 +52,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 }
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _HANDLE = re.compile(r"rh_([0-9a-f]{10})-([0-9a-f]{12})")
+_ICON_PRESET = re.compile(r"preset:[a-z0-9][a-z0-9_-]{0,31}")
+_ICON_DATA_URL = re.compile(r"data:image/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+")
+_ICON_DATA_URL_MAX = 65536
+_GROUP_MAX = 40
 
 
 @dataclass(frozen=True)
@@ -111,6 +115,53 @@ def check_name(name: str, what: str = "name") -> str:
     if not isinstance(name, str) or not _NAME.fullmatch(name):
         raise AuthError(f"invalid {what} {name!r}: use letters, digits, . _ - (at most 64)")
     return name
+
+
+def check_icon(value: Any) -> str | None:
+    """Validate an optional icon descriptor: preset:<id>, glyph:<text>, or a small raster data URL.
+    Returns None when empty/None (clearing the override so the client uses its default matcher)."""
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise AuthError("icon must be a string or null")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise AuthError("icon must not contain control characters")
+    if value.startswith("preset:"):
+        if not _ICON_PRESET.fullmatch(value):
+            raise AuthError(f"invalid preset icon {value!r}")
+        return value
+    if value.startswith("glyph:"):
+        glyph = value[6:]
+        if not glyph.strip() or len(glyph) > 8 or len(glyph.encode("utf-8")) > 24:
+            raise AuthError("glyph icon must be 1 to 4 visible characters (or one emoji)")
+        if "<" in glyph or ">" in glyph:
+            raise AuthError("glyph icon must not contain angle brackets")
+        return f"glyph:{glyph.strip()}"
+    if value.startswith("data:"):
+        if len(value) > _ICON_DATA_URL_MAX:
+            raise AuthError(f"icon image is too large (max {_ICON_DATA_URL_MAX // 1024} KB encoded)")
+        if not _ICON_DATA_URL.fullmatch(value):
+            raise AuthError("icon image must be a base64 PNG, JPEG, WebP, or GIF data URL (SVG is not allowed)")
+        return value
+    raise AuthError("invalid icon: use preset:<id>, glyph:<text>, or a small PNG/JPEG/WebP/GIF data URL")
+
+
+def check_group(value: Any, *, allow_none_marker: bool = True) -> str | None:
+    """Validate an optional connection group name. None/empty clears back to auto-grouping; 'none' forces ungrouped."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AuthError("group must be a string or null")
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > _GROUP_MAX:
+        raise AuthError(f"group name must be at most {_GROUP_MAX} characters")
+    if "/" in text or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise AuthError("group name must not contain slashes or control characters")
+    if not allow_none_marker and text.lower() == "none":
+        raise AuthError("group name 'none' is reserved for ungrouped connections")
+    return text
 
 
 # --------------------------------------------------------------------------
@@ -241,11 +292,11 @@ class AuthStore:
         try:
             st = self.path.stat()
         except FileNotFoundError:
-            return {"identities": {}, "profiles": {}, "tokens": {}, "settings": {}}
+            return {"identities": {}, "profiles": {}, "tokens": {}, "settings": {}, "groups": {}}
         stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
         if self._cache is None or self._cache[0] != stamp:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            for key in ("identities", "profiles", "tokens", "settings"):
+            for key in ("identities", "profiles", "tokens", "settings", "groups"):
                 raw.setdefault(key, {})
             self._cache = (stamp, raw)
         return self._cache[1]
@@ -377,11 +428,17 @@ class AuthStore:
 
     # -- identities, connections, profiles ----------------------------------
     def set_identity(
-        self, name: str, grants: list[str] | None = None, accounts: list[str] | None = None, disabled: bool | None = None
+        self,
+        name: str,
+        grants: list[str] | None = None,
+        accounts: list[str] | None = None,
+        disabled: bool | None = None,
+        icon: Any = _UNSET,
     ) -> dict[str, Any]:
         check_name(name, "identity")
         if grants is not None:
             check_grants(grants)
+        norm_icon = _UNSET if icon is _UNSET else check_icon(icon)
 
         def change(d: dict[str, Any]) -> dict[str, Any]:
             item = d["identities"].setdefault(name, {"grants": [], "accounts": [], "connections": {}, "disabled": False})
@@ -395,6 +452,11 @@ class AuthStore:
                 item["accounts"] = list(accounts)
             if disabled is not None:
                 item["disabled"] = bool(disabled)
+            if norm_icon is not _UNSET:
+                if norm_icon is None:
+                    item.pop("icon", None)
+                else:
+                    item["icon"] = norm_icon
             return item
 
         return self.update(change)
@@ -415,11 +477,15 @@ class AuthStore:
         grants: list[str] | None = None,
         profile: str | None = None,
         disabled: bool | None = None,
+        group: Any = _UNSET,
+        icon: Any = _UNSET,
     ) -> dict[str, Any]:
         """Create or change a connection. profile="" removes the profile, grants=[] allows nothing."""
         check_name(name, "connection")
         if grants is not None:
             check_grants(grants)
+        norm_group = _UNSET if group is _UNSET else check_group(group)
+        norm_icon = _UNSET if icon is _UNSET else check_icon(icon)
 
         def change(d: dict[str, Any]) -> dict[str, Any]:
             owner = d["identities"].get(identity)
@@ -434,6 +500,16 @@ class AuthStore:
                 item["profile"] = profile or None
             if disabled is not None:
                 item["disabled"] = bool(disabled)
+            if norm_group is not _UNSET:
+                if norm_group is None:
+                    item.pop("group", None)
+                else:
+                    item["group"] = norm_group
+            if norm_icon is not _UNSET:
+                if norm_icon is None:
+                    item.pop("icon", None)
+                else:
+                    item["icon"] = norm_icon
             return item
 
         return self.update(change)
@@ -446,8 +522,10 @@ class AuthStore:
         alias: dict[str, str] | None = None,
         auto_expose: bool | None = None,
         alias_expose: bool | None = None,
+        icon: Any = _UNSET,
     ) -> dict[str, Any]:
         check_name(name, "profile")
+        norm_icon = _UNSET if icon is _UNSET else check_icon(icon)
         for patterns in (expose, exposable):
             if patterns is not None:
                 check_grants(patterns)
@@ -465,6 +543,36 @@ class AuthStore:
                 item["auto_expose"] = bool(auto_expose)
             if alias_expose is not None:
                 item["alias_expose"] = bool(alias_expose)
+            if norm_icon is not _UNSET:
+                if norm_icon is None:
+                    item.pop("icon", None)
+                else:
+                    item["icon"] = norm_icon
+            return item
+
+        return self.update(change)
+
+    def groups(self) -> dict[str, dict[str, Any]]:
+        return dict(sorted((self.data().get("groups") or {}).items()))
+
+    def set_group(self, name: str, icon: Any = _UNSET) -> dict[str, Any]:
+        group = check_group(name, allow_none_marker=False)
+        if group is None:
+            raise AuthError("group name must not be empty")
+        norm_icon = _UNSET if icon is _UNSET else check_icon(icon)
+
+        def change(d: dict[str, Any]) -> dict[str, Any]:
+            groups = d.setdefault("groups", {})
+            item = dict(groups.get(group) or {})
+            if norm_icon is not _UNSET:
+                if norm_icon is None:
+                    item.pop("icon", None)
+                else:
+                    item["icon"] = norm_icon
+            if item:
+                groups[group] = item
+            else:
+                groups.pop(group, None)
             return item
 
         return self.update(change)
@@ -605,11 +713,16 @@ class AuthStore:
                     "grants": c.get("grants"),
                     "profile": c.get("profile"),
                     "disabled": bool(c.get("disabled")),
+                    "group": c.get("group"),
+                    "icon": c.get("icon"),
                 }
             for key in seen:
                 who, _, name = key.partition("/")
                 if who == ident and name:
-                    conns.setdefault(name, {"stored": False, "grants": None, "profile": None, "disabled": False})
+                    conns.setdefault(
+                        name,
+                        {"stored": False, "grants": None, "profile": None, "disabled": False, "group": None, "icon": None},
+                    )
             for name, c in conns.items():
                 s = seen.get(f"{ident}/{name}") or {}
                 c["first_seen"], c["last_seen"] = s.get("first"), s.get("last")

@@ -232,13 +232,19 @@ class Connection:
     grants: tuple[str, ...] | None = None
     profile: str | None = None
     disabled: bool = False
+    group: str | None = None
+    icon: str | None = None
 
     @classmethod
     def from_dict(cls, name: str, d: dict[str, Any]) -> "Connection":
         profile = d.get("profile")
         grants = d.get("grants")
+        group = d.get("group")
+        icon = d.get("icon")
         return cls(name=name, grants=tuple(str(g) for g in grants) if isinstance(grants, list) else None,
-                   profile=str(profile) if profile else None, disabled=bool(d.get("disabled")))
+                   profile=str(profile) if profile else None, disabled=bool(d.get("disabled")),
+                   group=str(group) if isinstance(group, str) and group else None,
+                   icon=str(icon) if isinstance(icon, str) and icon else None)
 
 
 @dataclass(frozen=True)
@@ -247,13 +253,16 @@ class Identity:
     grants: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()
     disabled: bool = False
+    icon: str | None = None
     connections: tuple[Connection, ...] = ()
 
     @classmethod
     def from_dict(cls, name: str, d: dict[str, Any]) -> "Identity":
         conns = d.get("connections") if isinstance(d.get("connections"), dict) else {}
+        icon = d.get("icon")
         return cls(name=name, grants=tuple(str(g) for g in _tuple(d.get("grants"))),
                    accounts=tuple(str(a) for a in _tuple(d.get("accounts"))), disabled=bool(d.get("disabled")),
+                   icon=str(icon) if isinstance(icon, str) and icon else None,
                    connections=tuple(Connection.from_dict(k, v) for k, v in sorted(conns.items())
                                      if isinstance(v, dict)))
 
@@ -264,6 +273,7 @@ class TokenRecord:
     identity: str = ""
     connection: str = ""
     use: str = "mcp"
+    created: int | None = None
     expires: int | None = None
     last_used: int | None = None
     revoked: bool = False
@@ -277,6 +287,7 @@ class TokenRecord:
         grants = d.get("grants")
         return cls(id=str(d["id"]), identity=str(d.get("identity") or ""), connection=str(d.get("connection") or ""),
                    use=str(d.get("use") or "mcp"),
+                   created=int(d["created"]) if isinstance(d.get("created"), (int, float)) and d["created"] else None,
                    expires=int(d["expires"]) if isinstance(d.get("expires"), (int, float)) else None,
                    last_used=int(d["last_used"]) if isinstance(d.get("last_used"), (int, float)) and d["last_used"] else None,
                    revoked=bool(d.get("revoked")),
@@ -372,15 +383,18 @@ class Profile:
     alias: dict[str, str] = field(default_factory=dict)
     auto_expose: Any = None
     alias_expose: Any = None
+    icon: str | None = None
 
     @classmethod
     def from_dict(cls, name: str, d: Any) -> "Profile":
         d = d if isinstance(d, dict) else {}
         alias = d.get("alias")
+        icon = d.get("icon")
         return cls(name=name, expose=tuple(str(x) for x in _tuple(d.get("expose"))),
                    exposable=tuple(str(x) for x in _tuple(d.get("exposable"))),
                    alias={str(k): str(v) for k, v in alias.items()} if isinstance(alias, dict) else {},
-                   auto_expose=d.get("auto_expose"), alias_expose=d.get("alias_expose"))
+                   auto_expose=d.get("auto_expose"), alias_expose=d.get("alias_expose"),
+                   icon=str(icon) if isinstance(icon, str) and icon else None)
 
 
 @dataclass(frozen=True)
@@ -430,6 +444,8 @@ class ConnectionNode:
     grants: tuple[str, ...] | None = None  # narrows the identity's grants; None = no narrowing, () = allows nothing
     profile: str | None = None
     disabled: bool = False
+    group: str | None = None
+    icon: str | None = None
     first_seen: int | None = None
     last_seen: int | None = None
     tokens: tuple[TokenRecord, ...] = ()
@@ -444,9 +460,13 @@ class ConnectionNode:
 
         grants = d.get("grants")
         profile = d.get("profile")
+        group = d.get("group")
+        icon = d.get("icon")
         return cls(name=name, stored=bool(d.get("stored")),
                    grants=tuple(str(g) for g in grants) if isinstance(grants, list) else None,
                    profile=str(profile) if profile else None, disabled=bool(d.get("disabled")),
+                   group=str(group) if isinstance(group, str) and group else None,
+                   icon=str(icon) if isinstance(icon, str) and icon else None,
                    first_seen=epoch("first_seen"), last_seen=epoch("last_seen"))
 
 
@@ -461,6 +481,7 @@ class IdentityNode:
     grants: tuple[str, ...] = ()
     accounts: tuple[str, ...] = ()
     disabled: bool = False
+    icon: str | None = None
     known: bool = True
     connections: tuple[ConnectionNode, ...] = ()
 

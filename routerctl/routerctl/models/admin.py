@@ -49,17 +49,18 @@ class AdminGateway:
         return [Identity.from_dict(name, d) for name, d in sorted(data.items()) if isinstance(d, dict)]
 
     def set_identity(self, name: str, *, grants: list[str] | None = None, accounts: list[str] | None = None,
-                     disabled: bool | None = None) -> Identity:
-        """Create or update an identity. A field left as None keeps its current value."""
-        body = _clean(grants=grants, accounts=accounts, disabled=disabled)
+                     disabled: bool | None = None, icon: str | None = None) -> Identity:
+        """Create or update an identity. A field left as None keeps its current value; icon='' clears it."""
+        body = _clean(grants=grants, accounts=accounts, disabled=disabled, icon=icon)
         return Identity.from_dict(name, self._send("PUT", f"/admin/identities/{_seg(name)}", body))
 
     def remove_identity(self, name: str) -> str:
         return str(self._send("DELETE", f"/admin/identities/{_seg(name)}").get("deleted", name))
 
     def set_connection(self, identity: str, name: str, *, grants: list[str] | None = None,
-                       profile: str | None = None, disabled: bool | None = None) -> Connection:
-        body = _clean(grants=grants, profile=profile, disabled=disabled)
+                       profile: str | None = None, disabled: bool | None = None,
+                       group: str | None = None, icon: str | None = None) -> Connection:
+        body = _clean(grants=grants, profile=profile, disabled=disabled, group=group, icon=icon)
         path = f"/admin/identities/{_seg(identity)}/connections/{_seg(name)}"
         return Connection.from_dict(name, self._send("PUT", path, body))
 
@@ -70,15 +71,25 @@ class AdminGateway:
         return {ident: [ConnectionNode.from_dict(name, d) for name, d in sorted(conns.items())]
                 for ident, conns in sorted(data.items()) if isinstance(conns, dict)}
 
+    def groups(self) -> dict[str, dict[str, Any]]:
+        """Saved icon/metadata for connection groups, keyed by group name."""
+        data = self._object(self._send("GET", "/admin/groups"), "groups", dict)
+        return {str(k): dict(v) for k, v in sorted(data.items()) if isinstance(v, dict)}
+
+    def set_group(self, name: str, *, icon: str | None = None) -> dict[str, Any]:
+        body = _clean(icon=icon)
+        return self._send("PUT", f"/admin/groups/{_seg(name)}", body)
+
     # -- router profiles -------------------------------------------------------------------------
     def profiles(self) -> list[Profile]:
         data = self._object(self._send("GET", "/admin/profiles"), "profiles", dict)
         return [Profile.from_dict(name, d) for name, d in sorted(data.items())]
 
     def set_profile(self, name: str, *, expose: list[str] | None = None, exposable: list[str] | None = None,
-                    alias: dict[str, str] | None = None, auto_expose: Any = None, alias_expose: Any = None) -> Profile:
+                    alias: dict[str, str] | None = None, auto_expose: Any = None, alias_expose: Any = None,
+                    icon: str | None = None) -> Profile:
         body = _clean(expose=expose, exposable=exposable, alias=alias, auto_expose=auto_expose,
-                      alias_expose=alias_expose)
+                      alias_expose=alias_expose, icon=icon)
         return Profile.from_dict(name, self._send("PUT", f"/admin/profiles/{_seg(name)}", body))
 
     # -- tokens ----------------------------------------------------------------------------------

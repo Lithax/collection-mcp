@@ -594,6 +594,7 @@ def make_admin_routes(
                 grants=body.get("grants"),
                 accounts=body.get("accounts"),
                 disabled=body.get("disabled"),
+                icon=body["icon"] if "icon" in body else rauth._UNSET,
             )
             if on_policy_change is not None:
                 on_policy_change()
@@ -637,6 +638,8 @@ def make_admin_routes(
                 grants=body.get("grants"),
                 profile=body.get("profile"),
                 disabled=body.get("disabled"),
+                group=body["group"] if "group" in body else rauth._UNSET,
+                icon=body["icon"] if "icon" in body else rauth._UNSET,
             )
             if on_policy_change is not None:
                 on_policy_change()
@@ -674,6 +677,7 @@ def make_admin_routes(
                 alias=aliases,
                 auto_expose=body.get("auto_expose"),
                 alias_expose=body.get("alias_expose"),
+                icon=body["icon"] if "icon" in body else rauth._UNSET,
             )
             if on_policy_change is not None:
                 on_policy_change()
@@ -872,6 +876,27 @@ def make_admin_routes(
             return auth
         return JSONResponse({"connections": store.connections()})
 
+    async def list_groups(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "read")
+        if isinstance(auth, JSONResponse):
+            return auth
+        return JSONResponse({"groups": store.groups()})
+
+    async def put_group(request: Request) -> JSONResponse:
+        auth = _require_admin(request, "write")
+        if isinstance(auth, JSONResponse):
+            return auth
+        name = request.path_params["name"]
+        try:
+            body = await _read_json(request)
+            item = store.set_group(
+                name,
+                icon=body["icon"] if "icon" in body else rauth._UNSET,
+            )
+            return JSONResponse({"group": name, **item})
+        except (rauth.AuthError, ValueError) as e:
+            return JSONResponse({"error": str(e)}, status_code=400)
+
     async def get_catalog(request: Request) -> JSONResponse:
         """Every configured server with the tools it offers, for pickers (grants, aliases, expose lists)."""
         auth = _require_admin(request, "read")
@@ -914,6 +939,8 @@ def make_admin_routes(
         Route("/admin/identities/{name}", delete_identity, methods=["DELETE"]),
         Route("/admin/identities/{identity}/connections/{name}", put_connection, methods=["PUT"]),
         Route("/admin/connections", list_connections, methods=["GET"]),
+        Route("/admin/groups", list_groups, methods=["GET"]),
+        Route("/admin/groups/{name}", put_group, methods=["PUT"]),
         Route("/admin/catalog", get_catalog, methods=["GET"]),
         Route("/admin/profiles", list_profiles, methods=["GET"]),
         Route("/admin/profiles/{name}", put_profile, methods=["PUT"]),

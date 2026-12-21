@@ -330,10 +330,10 @@ class TestAdminPage(WebCase):
 
     def test_the_lists_the_page_reads_have_the_fields_it_shows(self):
         alice = self.identity("alice")
-        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "connections"})
-        self.assertEqual(set(alice["connections"][0]), {"name", "grants", "profile", "disabled"})
+        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "icon", "connections"})
+        self.assertEqual(set(alice["connections"][0]), {"name", "grants", "profile", "disabled", "group", "icon"})
         profile = self.call("admin.profiles", web=self.admin)["data"][0]
-        self.assertEqual(set(profile), {"name", "expose", "exposable", "alias", "auto_expose", "alias_expose"})
+        self.assertEqual(set(profile), {"name", "expose", "exposable", "alias", "auto_expose", "alias_expose", "icon"})
         server = self.call("admin.servers", web=self.admin)["data"][0]
         self.assertTrue({"name", "transport", "description", "disabled", "notices", "skills"}.issubset(set(server)))
         self.assertTrue({"connected", "session_count", "sessions", "managed", "last_error", "endpoint"}.issubset(set(server)))
@@ -363,12 +363,27 @@ class TestAdminPage(WebCase):
         tree = self.call("admin.tree", web=self.admin)
         self.assertEqual((tree["ok"], tree["kind"], tree["notes"]), (True, "tree", []))
         alice = tree["data"][0]
-        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "known", "connections"})
+        self.assertEqual(set(alice), {"name", "grants", "accounts", "disabled", "icon", "known", "connections"})
         self.assertEqual([c["name"] for c in alice["connections"]], ["chatgpt", "claude"])
         seen, stored = alice["connections"]
-        self.assertEqual(set(stored), {"name", "stored", "grants", "profile", "disabled", "first_seen", "last_seen", "tokens"})
+        self.assertEqual(set(stored), {"name", "stored", "grants", "profile", "disabled", "group", "icon", "first_seen", "last_seen", "tokens"})
         self.assertEqual((seen["stored"], seen["last_seen"], seen["tokens"]), (False, 1_900_003_600, []))
         self.assertEqual((stored["stored"], [t["state"] for t in stored["tokens"]]), (True, ["active"]))
+
+    def test_icons_and_connection_groups_round_trip_through_web_api(self):
+        r1 = self.call("admin.set_identity", {"name": "alice", "icon": "preset:crown"}, web=self.admin)
+        self.assertTrue(r1["ok"] and r1["data"][0]["icon"] == "preset:crown", r1)
+        r2 = self.call("admin.set_connection", {"identity": "alice", "name": "claude", "group": "Anthropic", "icon": "preset:anthropic"}, web=self.admin)
+        self.assertTrue(r2["ok"], r2)
+        r3 = self.call("admin.set_profile", {"name": "lean", "icon": "glyph:⚡"}, web=self.admin)
+        self.assertTrue(r3["ok"] and r3["data"][0]["icon"] == "glyph:⚡", r3)
+        r4 = self.call("admin.set_group", {"name": "Anthropic", "icon": "preset:sparkles"}, web=self.admin)
+        self.assertTrue(r4["ok"], r4)
+        groups = self.call("admin.groups", web=self.admin)
+        self.assertTrue(groups["ok"] and groups["data"]["Anthropic"]["icon"] == "preset:sparkles", groups)
+        # Clearing with empty string removes custom icon and restores auto
+        self.assertTrue(self.call("admin.set_group", {"name": "Anthropic", "icon": ""}, web=self.admin)["ok"])
+        self.assertEqual(self.call("admin.groups", web=self.admin)["data"], {})
 
     def test_a_connection_that_allows_nothing_reaches_the_page_as_an_empty_list_not_as_null(self):
         # the page tells "no narrowing" (null) from "nothing allowed" ([]) by this difference

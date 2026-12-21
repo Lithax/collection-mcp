@@ -25,7 +25,7 @@ ALLOWED: dict[str, frozenset[str]] = {
     "admin": frozenset({"identities", "set_identity", "remove_identity", "set_connection", "profiles", "set_profile",
                         "tokens", "issue_token", "revoke_token", "revocations", "settings", "set_settings", "servers",
                         "server_config", "set_server", "remove_server", "server_action", "server_log", "logs",
-                        "manifest", "public_key", "tree", "catalog"}),
+                        "manifest", "public_key", "tree", "catalog", "groups", "set_group"}),
 }
 
 # Operations the server answers itself because they need state it keeps (the chat handle of each profile).
