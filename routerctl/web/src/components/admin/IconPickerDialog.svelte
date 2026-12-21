@@ -213,11 +213,11 @@
 
       <div class="space-y-2">
         <span class="label mb-0">Providers</span>
-        <div class="grid grid-cols-3 gap-2 sm:grid-cols-6">
+        <div class="grid grid-cols-4 gap-2 sm:grid-cols-8">
           {#each PROVIDER_PRESETS as p (p.id)}
             <button
               type="button"
-              class="flex flex-col items-center gap-1 rounded-lg border p-2 text-center transition-colors hover:bg-muted {selected === `preset:${p.id}` ? 'border-primary bg-primary/8 ring-1 ring-primary/40' : 'border-border'}"
+              class="flex flex-col items-center gap-1 rounded-lg border px-1 py-2 text-center transition-colors hover:bg-muted {selected === `preset:${p.id}` ? 'border-primary bg-primary/8 ring-1 ring-primary/40' : 'border-border'}"
               aria-pressed={selected === `preset:${p.id}`}
               title="{p.label} — {p.hint}"
               onclick={() => choosePreset(p.id)}

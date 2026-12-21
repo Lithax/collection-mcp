@@ -6,9 +6,11 @@ const PRESET_RE = /^preset:([a-z0-9][a-z0-9_-]{0,31})$/;
 const DATA_URL_RE = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
 
 export const PROVIDER_PRESETS = [
-  { id: 'anthropic', label: 'Anthropic', hint: 'Claude, Sonnet, Opus, Haiku', group: 'Anthropic' },
+  { id: 'anthropic', label: 'Anthropic', hint: 'Anthropic organization', group: 'Anthropic' },
+  { id: 'claude', label: 'Claude', hint: 'Claude, Sonnet, Opus, Haiku', group: 'Anthropic' },
   { id: 'openai', label: 'OpenAI', hint: 'ChatGPT, GPT, Codex, o1/o3/o4', group: 'OpenAI' },
-  { id: 'google', label: 'Google', hint: 'Gemini, AI Studio, Vertex', group: 'Google' },
+  { id: 'google', label: 'Google', hint: 'Google, Vertex', group: 'Google' },
+  { id: 'gemini', label: 'Gemini', hint: 'Gemini, AI Studio', group: 'Google' },
   { id: 'zai', label: 'Z.AI', hint: 'Zhipu, GLM', group: 'Z.AI' },
   { id: 'qwen', label: 'Qwen', hint: 'Tongyi, QwQ', group: 'Qwen' },
   { id: 'deepseek', label: 'DeepSeek', hint: 'DeepSeek R1 / V3', group: 'DeepSeek' },
@@ -35,15 +37,23 @@ export const GENERAL_PRESETS = [
 
 export const ALL_PRESETS = [...PROVIDER_PRESETS, ...GENERAL_PRESETS];
 export const PRESET_IDS = new Set(ALL_PRESETS.map((p) => p.id));
-export const PROVIDER_GROUPS = PROVIDER_PRESETS.map((p) => p.group);
+export const PROVIDER_GROUPS = [...new Set(PROVIDER_PRESETS.map((p) => p.group))];
 
 /** Default pattern rules. More specific provider rules come before generic client/role rules. */
 export const DEFAULT_PATTERN_RULES = Object.freeze([
   // Providers (match connections, groups, and profiles containing provider names)
   {
+    id: 'provider-claude',
+    kinds: ['connection', 'profile'],
+    test: /(?:^|[^a-z0-9])(claude|sonnet|opus|haiku)(?:$|[^a-z0-9])/i,
+    icon: 'preset:claude',
+    group: 'Anthropic',
+    label: 'Claude',
+  },
+  {
     id: 'provider-anthropic',
     kinds: ['connection', 'group', 'profile'],
-    test: /(?:^|[^a-z0-9])(anthropic|claude|sonnet|opus|haiku)(?:$|[^a-z0-9])/i,
+    test: /(?:^|[^a-z0-9])(anthropic)(?:$|[^a-z0-9])/i,
     icon: 'preset:anthropic',
     group: 'Anthropic',
     label: 'Anthropic',
@@ -57,9 +67,17 @@ export const DEFAULT_PATTERN_RULES = Object.freeze([
     label: 'OpenAI',
   },
   {
+    id: 'provider-gemini',
+    kinds: ['connection', 'profile'],
+    test: /(?:^|[^a-z0-9])(gemini|aistudio|ai-studio|bard)(?:$|[^a-z0-9])/i,
+    icon: 'preset:gemini',
+    group: 'Google',
+    label: 'Gemini',
+  },
+  {
     id: 'provider-google',
     kinds: ['connection', 'group', 'profile'],
-    test: /(?:^|[^a-z0-9])(google|gemini|aistudio|ai-studio|vertex)(?:$|[^a-z0-9])/i,
+    test: /(?:^|[^a-z0-9])(google|vertex)(?:$|[^a-z0-9])/i,
     icon: 'preset:google',
     group: 'Google',
     label: 'Google',

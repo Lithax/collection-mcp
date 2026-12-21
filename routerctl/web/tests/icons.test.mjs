@@ -15,15 +15,15 @@ import {
 
 test('auto matcher detects all 6 requested providers', () => {
   const cases = [
-    ['claude', 'preset:anthropic', 'Anthropic'],
+    ['claude', 'preset:claude', 'Anthropic'],
     ['anthropic-work', 'preset:anthropic', 'Anthropic'],
-    ['opus-4', 'preset:anthropic', 'Anthropic'],
+    ['opus-4', 'preset:claude', 'Anthropic'],
     ['chatgpt', 'preset:openai', 'OpenAI'],
     ['codex-cli', 'preset:openai', 'OpenAI'],
     ['openai-prod', 'preset:openai', 'OpenAI'],
     ['gpt-5', 'preset:openai', 'OpenAI'],
     ['o3-mini', 'preset:openai', 'OpenAI'],
-    ['aistudio-gemini', 'preset:google', 'Google'],
+    ['aistudio-gemini', 'preset:gemini', 'Google'],
     ['google-vertex', 'preset:google', 'Google'],
     ['z.ai-agent', 'preset:zai', 'Z.AI'],
     ['glm-4.5', 'preset:zai', 'Z.AI'],
@@ -43,7 +43,7 @@ test('auto matcher covers identities, profiles, and generic connections', () => 
   assert.equal(resolveIcon('', 'identity', 'owner').spec.preset, 'crown');
   assert.equal(resolveIcon('', 'identity', 'ci-bot').spec.preset, 'bot');
   assert.equal(resolveIcon('', 'identity', 'alice').spec.preset, 'user');
-  assert.equal(resolveIcon('', 'profile', 'claude-work').spec.preset, 'anthropic');
+  assert.equal(resolveIcon('', 'profile', 'claude-work').spec.preset, 'claude');
   assert.equal(resolveIcon('', 'profile', 'lean').spec.preset, 'zap');
   assert.equal(resolveIcon('', 'profile', 'dev-tools').spec.preset, 'code');
   assert.equal(resolveIcon('', 'connection', 'laptop').spec.preset, 'laptop');
@@ -63,7 +63,7 @@ test('pluggable pattern rule overrides built-ins and unregisters cleanly', () =>
   assert.equal(resolveIcon('', 'connection', 'custom-claude').spec.preset, 'sparkles');
   assert.equal(resolveConnectionGroup({ name: 'custom-claude' }).name, 'Custom Lab');
   remove();
-  assert.equal(resolveIcon('', 'connection', 'custom-claude').spec.preset, 'anthropic');
+  assert.equal(resolveIcon('', 'connection', 'custom-claude').spec.preset, 'claude');
 });
 
 test('explicit icon overrides auto matcher and invalid values fall back to auto', () => {
